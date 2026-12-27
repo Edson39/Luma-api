@@ -5,9 +5,16 @@ pessoas usarem nos sites e apps delas. Sem dependências: só Python 3.
 
 **Endereço público:** https://luma-api-beiv.onrender.com
 **Modelo:** `luma` (alias `luma-1.0`) — IA própria, **não é OpenAI nem Gemini**.
-Treinada com 2.000 livros de domínio público (616 pt + 871 es + 513 en),
-2.230 artigos da Wikipédia e milhares de respostas ensinadas por equipes de
-agentes. Ela admite quando não sabe e não sabe notícias de hoje.
+Treinada com 3.368 livros/textos de domínio público (971 pt + 871 es +
+1.526 en; fontes: Project Gutenberg, Wikisource PT e Internet Archive),
+3.271 artigos da Wikipédia PT, 211 milhões de palavras e 9.728 respostas
+ensinadas por equipes de agentes (incluindo linguagens de programação:
+Python, JavaScript, Java, C, C++, C#, PHP, Go, Rust, Kotlin, Swift,
+HTML/CSS e SQL). Também faz contas, porcentagem, juros simples, conversão
+de unidades, data/hora, gera senha, sorteia número, traduz frases comuns
+pt→en/es, corrige ortografia comum, resume trechos e inventa
+história/poema. Ela admite quando não sabe, não sabe notícias de hoje,
+não tem cotação ao vivo e não cria linguagem de programação.
 
 ## Começo rápido (3 passos)
 

@@ -29,7 +29,9 @@ def main() -> int:
     inicio = time.time()
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "luma-acordar/1.0"})
-        with urllib.request.urlopen(req, timeout=90) as resp:
+        # Usa o proxy do ambiente quando existir (sem ele a conexão direta é fechada).
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler())
+        with opener.open(req, timeout=90) as resp:
             corpo = resp.read(200).decode("utf-8", "replace")
             print(f"OK {resp.status} {url} em {time.time()-inicio:.1f}s: {corpo[:120]}")
             return 0

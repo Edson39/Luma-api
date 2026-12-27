@@ -123,6 +123,15 @@ class Luma:
         return f"{fmt(a)} {op} {fmt(b)} = {fmt(r)}. Essa eu aprendi a fazer!"
 
     def responder(self, mensagem):
+        try:
+            from ferramentas import ferramenta
+            f = ferramenta(mensagem, trigramas=self.trigramas,
+                           buscar_trecho=self.buscar_trecho)
+        except Exception:
+            f = None
+        if f:
+            return {"resposta": f, "intencao": "ferramenta", "confianca": 1.0,
+                    "fonte": "ferramentas da Luma"}
         conta = self._conta(mensagem)
         if conta:
             return {"resposta": conta, "intencao": "conta", "confianca": 1.0, "fonte": "calculadora"}
