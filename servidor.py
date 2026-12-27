@@ -1,18 +1,66 @@
 #!/usr/bin/env python3
 """API da Luma — servidor real, só biblioteca padrão do Python.
-Uso: LUMA_ADMIN_KEY=segredo python3 servidor.py [porta]  (padrão 8791)"""
-import hashlib, json, os, secrets, sqlite3, sys, time
+
+Modelo: "luma" (alias "luma-1.0"), IA própria treinada do zero com livros
+de domínio público + ensinamentos das equipes de agentes. Não é OpenAI
+nem Gemini. Compatível com o formato OpenAI em /v1/chat/completions.
+
+Uso: LUMA_ADMIN_KEY=segredo python3 servidor.py [porta]  (padrão 8791)
+"""
+import hashlib, json, os, secrets, sqlite3, sys, time, traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, unquote
 from luma_brain import Luma
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(BASE, "luma_api.db")
 ADMIN = os.environ.get("LUMA_ADMIN_KEY", "")
-PLANOS = {"gratis": {"por_minuto": 10, "por_dia": 200}, "pro": {"por_minuto": 60, "por_dia": 5000}}
+API_VERSAO = "1.1.0"
+MODELO = "luma"
+MODELO_ALIAS = "luma-1.0"
+MODELOS_ACEITOS = {MODELO, MODELO_ALIAS, "luma-1", "luma-latest"}
+PLANOS = {"gratis": {"por_minuto": 10, "por_dia": 200},
+          "pro": {"por_minuto": 60, "por_dia": 5000}}
+MAX_CORPO = 256 * 1024          # 256 KB por requisição
+MAX_MENSAGEM = 4000             # caracteres da pergunta
+MAX_HISTORICO = 20              # turnos usados do histórico
+INICIO = int(time.time())
+
+# Cérebro carregado UMA vez na subida do servidor.
 luma = Luma()
 
+
+def modelo_info():
+    s = luma.stats
+    return {
+        "id": MODELO,
+        "object": "model",
+        "created": INICIO,
+        "owned_by": "luma",
+        "aliases": [MODELO_ALIAS],
+        "descricao": ("IA própria treinada do zero com livros de domínio público "
+                      "(Project Gutenberg) e ensinamentos de equipes de agentes. "
+                      "Não é OpenAI, Gemini nem outro modelo de terceiros."),
+        "capacidades": ["chat em português", "histórico de conversa",
+                        "respostas sobre os livros lidos", "contas simples",
+                        "formato compatível com OpenAI (/v1/chat/completions)"],
+        "limites": ["não sabe notícias de hoje", "não navega na internet",
+                    "admite quando não sabe", "respostas curtas, sem texto longo"],
+        "treino": {"livros_lidos": s.get("livros"), "meta_livros": s.get("meta_livros"),
+                   "livros_por_idioma": s.get("livros_por_idioma"),
+                   "artigos_internet": s.get("artigos_internet"),
+                   "palavras_lidas": s.get("palavras_lidas"),
+                   "respostas_ensinadas": s.get("respostas_diretas"),
+                   "intencoes": s.get("intencoes")},
+    }
+
+
+# ---------------------------------------------------------------- banco
 def db():
-    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
+    c = sqlite3.connect(DB, timeout=10)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA busy_timeout=5000")
     c.execute("""CREATE TABLE IF NOT EXISTS chaves(
       id INTEGER PRIMARY KEY, nome TEXT, prefixo TEXT, hash TEXT UNIQUE, plano TEXT,
       criada_em INTEGER, revogada INTEGER DEFAULT 0)""")
@@ -22,158 +70,523 @@ def db():
       id INTEGER PRIMARY KEY, ip TEXT, ts INTEGER)""")
     return c
 
+
 def ip_cliente(handler):
-    # Atrás do Render/Cloudflare o IP real vem no X-Forwarded-For.
     fwd = handler.headers.get("X-Forwarded-For", "")
     return (fwd.split(",")[0].strip() if fwd else handler.client_address[0])[:64]
 
-def hash_chave(chave): return hashlib.sha256(chave.encode()).hexdigest()
+
+def hash_chave(chave):
+    return hashlib.sha256(chave.encode()).hexdigest()
+
 
 def criar_chave(nome, plano="gratis"):
     chave = "luma_" + secrets.token_urlsafe(24)
-    c = db(); cur = c.execute("INSERT INTO chaves(nome,prefixo,hash,plano,criada_em) VALUES(?,?,?,?,?)",
+    c = db()
+    cur = c.execute(
+        "INSERT INTO chaves(nome,prefixo,hash,plano,criada_em) VALUES(?,?,?,?,?)",
         (nome, chave[:12], hash_chave(chave), plano, int(time.time())))
     c.commit(); kid = cur.lastrowid; c.close()
     return {"id": kid, "nome": nome, "plano": plano, "chave": chave,
+            "modelo": MODELO,
             "aviso": "Guarde agora: a chave só aparece uma vez. No banco fica só o hash."}
 
-def autenticar(handler):
-    chave = handler.headers.get("X-API-Key") or ""
-    auth = handler.headers.get("Authorization", "")
-    if auth.lower().startswith("bearer "): chave = auth[7:].strip()
-    if not chave: return None
-    c = db(); row = c.execute("SELECT * FROM chaves WHERE hash=? AND revogada=0", (hash_chave(chave),)).fetchone()
-    c.close(); return dict(row) if row else None
 
-def limite_excedido(chave):
-    plano = PLANOS.get(chave["plano"], PLANOS["gratis"]); agora = int(time.time())
+def autenticar(handler):
+    chave = (handler.headers.get("X-API-Key") or "").strip()
+    auth = handler.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        chave = auth[7:].strip()
+    if not chave:
+        return None
     c = db()
-    minuto = c.execute("SELECT COUNT(*) n FROM uso WHERE chave_id=? AND ts>?", (chave["id"], agora-60)).fetchone()["n"]
-    dia = c.execute("SELECT COUNT(*) n FROM uso WHERE chave_id=? AND ts>?", (chave["id"], agora-86400)).fetchone()["n"]
+    row = c.execute("SELECT * FROM chaves WHERE hash=? AND revogada=0",
+                    (hash_chave(chave),)).fetchone()
     c.close()
-    if minuto >= plano["por_minuto"]: return f"Limite de {plano['por_minuto']} requisições/minuto do plano {chave['plano']} atingido."
-    if dia >= plano["por_dia"]: return f"Cota diária de {plano['por_dia']} requisições do plano {chave['plano']} atingida."
-    return None
+    return dict(row) if row else None
+
+
+def uso_atual(chave):
+    agora = int(time.time())
+    c = db()
+    minuto = c.execute("SELECT COUNT(*) n FROM uso WHERE chave_id=? AND ts>?",
+                       (chave["id"], agora - 60)).fetchone()["n"]
+    dia = c.execute("SELECT COUNT(*) n FROM uso WHERE chave_id=? AND ts>?",
+                    (chave["id"], agora - 86400)).fetchone()["n"]
+    c.close()
+    return minuto, dia
+
 
 def registrar(chave_id, endpoint, status):
-    c = db(); c.execute("INSERT INTO uso(chave_id,ts,endpoint,status) VALUES(?,?,?,?)",
-                        (chave_id, int(time.time()), endpoint, status)); c.commit(); c.close()
+    try:
+        c = db()
+        c.execute("INSERT INTO uso(chave_id,ts,endpoint,status) VALUES(?,?,?,?)",
+                  (chave_id, int(time.time()), endpoint, status))
+        c.commit(); c.close()
+    except Exception:
+        pass  # registro de uso nunca derruba a resposta
+
+
+# ---------------------------------------------------------------- entrada
+def texto_de_conteudo(conteudo):
+    """Aceita content como texto ou lista de partes estilo OpenAI."""
+    if isinstance(conteudo, str):
+        return conteudo
+    if isinstance(conteudo, list):
+        partes = []
+        for p in conteudo:
+            if isinstance(p, str):
+                partes.append(p)
+            elif isinstance(p, dict):
+                partes.append(str(p.get("text") or p.get("texto") or ""))
+        return " ".join(x for x in partes if x)
+    return ""
+
+
+def extrair_conversa(dados):
+    """Aceita mensagem/message/prompt/messages/historico em vários formatos.
+    Retorna (mensagem_atual, turnos_anteriores[(papel, texto)])."""
+    if not isinstance(dados, dict):
+        return "", []
+    bruto = dados.get("historico") or dados.get("history") or dados.get("messages") or []
+    turnos = []
+    if isinstance(bruto, list):
+        for item in bruto[-(MAX_HISTORICO + 1):]:
+            if isinstance(item, str):
+                turnos.append(("user", item.strip()[:1000])); continue
+            if not isinstance(item, dict):
+                continue
+            papel = str(item.get("role") or item.get("papel") or "user").lower()
+            papel = {"usuario": "user", "usuário": "user", "assistente": "assistant",
+                     "system": "system", "sistema": "system"}.get(papel, papel)
+            texto = texto_de_conteudo(
+                item.get("content", item.get("conteudo", item.get("texto", "")))).strip()[:1000]
+            if papel in ("user", "assistant", "system") and texto:
+                turnos.append((papel, texto))
+    msg = ""
+    for campo in ("mensagem", "message", "prompt", "pergunta", "texto", "input"):
+        v = dados.get(campo)
+        if isinstance(v, str) and v.strip():
+            msg = v.strip(); break
+        if isinstance(v, list):  # prompt estilo OpenAI antigo
+            msg = texto_de_conteudo(v).strip()
+            if msg: break
+    if not msg:
+        usuarios = [t for p, t in turnos if p == "user"]
+        if usuarios:
+            msg = usuarios[-1]
+            # a última fala do usuário É a pergunta atual, não histórico
+            for i in range(len(turnos) - 1, -1, -1):
+                if turnos[i][0] == "user":
+                    del turnos[i]; break
+    return msg[:MAX_MENSAGEM], turnos[-MAX_HISTORICO:]
+
+
+REFERENCIAS = {"ele", "ela", "isso", "aquilo", "disso", "dele", "dela",
+               "esse", "essa", "continua", "porque", "porquê", "eles", "elas"}
+
+
+def responder_com_contexto(msg, turnos):
+    palavras = msg.lower().replace("?", " ").split()
+    anteriores = [t for p, t in turnos if p == "user" and t != msg]
+    contexto = bool(anteriores and (len(palavras) <= 4 or REFERENCIAS.intersection(palavras)))
+    pergunta = (anteriores[-1] + " " + msg) if contexto else msg
+    try:
+        r = luma.responder(pergunta[:2000])
+        if not isinstance(r, dict) or not r.get("resposta"):
+            raise ValueError("resposta vazia do cérebro")
+    except Exception:
+        traceback.print_exc()
+        r = {"resposta": "Isso eu ainda não sei responder — pergunta de outro jeito?",
+             "intencao": None, "confianca": 0.0, "fonte": None}
+    r["contexto_usado"] = contexto
+    r["modelo"] = MODELO
+    return r
+
+
+# ---------------------------------------------------------------- HTTP
+ROTAS = {
+    "/": {"GET"}, "/health": {"GET"}, "/v1/status": {"GET"},
+    "/v1/models": {"GET"}, "/v1/uso": {"GET"},
+    "/v1/chat": {"POST"}, "/v1/chat/completions": {"POST"},
+    "/v1/completions": {"POST"},
+    "/v1/chaves": {"GET", "POST"},
+}
+
 
 class H(BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
-    def enviar(self, codigo, obj):
+    timeout = 30
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass  # log próprio, curto e sem chave, em _log()
+
+    def _log(self, codigo, inicio):
+        ms = int((time.time() - inicio) * 1000)
+        print(f"{self.command} {self._rota()} -> {codigo} ({ms}ms)", flush=True)
+
+    def _rota(self):
+        rota = unquote(urlparse(self.path).path)
+        if len(rota) > 1 and rota.endswith("/"):
+            rota = rota.rstrip("/")
+        return rota or "/"
+
+    def enviar(self, codigo, obj, extras=None, inicio=None):
         corpo = b"" if codigo == 204 else json.dumps(obj, ensure_ascii=False).encode()
-        self.send_response(codigo)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        # CORS liberado pra qualquer site chamar a API do navegador (HTML/JS).
-        # Vai em TODAS as respostas, inclusive erros 400/401/403/404/429,
-        # senão o navegador bloqueia e o JS nem consegue ler o erro.
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key, Authorization, X-Admin-Key")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Max-Age", "86400")
-        self.send_header("Vary", "Origin")
-        self.send_header("Content-Length", str(len(corpo))); self.end_headers()
-        if corpo: self.wfile.write(corpo)
+        try:
+            self.send_response(codigo)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            # CORS em TODAS as respostas, inclusive erros — senão o navegador
+            # bloqueia e o JS do HTML nem consegue ler o erro.
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers",
+                             "Content-Type, X-API-Key, Authorization, X-Admin-Key")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS, HEAD")
+            self.send_header("Access-Control-Expose-Headers",
+                             "X-RateLimit-Limit, X-RateLimit-Remaining, Retry-After")
+            self.send_header("Access-Control-Max-Age", "86400")
+            self.send_header("Vary", "Origin")
+            self.send_header("X-API-Version", API_VERSAO)
+            for k, v in (extras or {}).items():
+                self.send_header(k, str(v))
+            self.send_header("Content-Length", str(len(corpo)))
+            self.end_headers()
+            if corpo and self.command != "HEAD":
+                self.wfile.write(corpo)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        if inicio is not None:
+            self._log(codigo, inicio)
+
+    def erro(self, codigo, cod, mensagem, dica, extras=None, inicio=None):
+        """Erro padronizado: {"erro": {codigo, mensagem, dica}} (+ espelho
+        "error" estilo OpenAI pra clientes que esperam esse formato)."""
+        return self.enviar(codigo, {
+            "erro": {"codigo": cod, "mensagem": mensagem, "dica": dica},
+            "error": {"message": mensagem, "type": cod, "code": cod, "param": None},
+        }, extras, inicio)
+
     def corpo_json(self):
-        try: return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-        except Exception: return {}
-    def do_OPTIONS(self): self.enviar(204, {})
+        """Retorna (dados, erro_http) — nunca levanta exceção."""
+        try:
+            tamanho = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return None, (400, "corpo_invalido", "Content-Length inválido.",
+                          "Envie um JSON válido no corpo da requisição.")
+        if tamanho > MAX_CORPO:
+            return None, (413, "corpo_muito_grande",
+                          f"Corpo maior que {MAX_CORPO // 1024} KB.",
+                          "Encurte a mensagem/histórico e tente de novo.")
+        if tamanho <= 0:
+            return {}, None
+        try:
+            bruto = self.rfile.read(tamanho)
+        except Exception:
+            return None, (400, "corpo_invalido", "Não consegui ler o corpo.",
+                          "Envie um JSON válido no corpo da requisição.")
+        if not bruto.strip():
+            return {}, None
+        try:
+            dados = json.loads(bruto.decode("utf-8", "replace"))
+        except Exception:
+            return None, (400, "json_invalido", "O corpo não é um JSON válido.",
+                          'Exemplo: {"mensagem": "oi"} com Content-Type: application/json.')
+        if not isinstance(dados, dict):
+            return None, (400, "json_invalido", "O JSON precisa ser um objeto { ... }.",
+                          'Exemplo: {"mensagem": "oi"}.')
+        return dados, None
+
+    # -- autenticação + limite, com headers de rate limit
+    def exigir_chave(self, rota, inicio):
+        """Retorna (chave, headers_rate) ou (None, None) já tendo respondido."""
+        chave = autenticar(self)
+        if not chave:
+            self.erro(401, "chave_invalida",
+                      "Chave inválida ou ausente.",
+                      "Gere uma chave grátis com POST /v1/chaves e envie no header "
+                      "X-API-Key: luma_... ou Authorization: Bearer luma_...",
+                      inicio=inicio)
+            return None, None
+        plano = PLANOS.get(chave["plano"], PLANOS["gratis"])
+        minuto, dia = uso_atual(chave)
+        headers = {"X-RateLimit-Limit": plano["por_minuto"],
+                   "X-RateLimit-Remaining": max(plano["por_minuto"] - minuto, 0),
+                   "X-RateLimit-Limit-Day": plano["por_dia"],
+                   "X-RateLimit-Remaining-Day": max(plano["por_dia"] - dia, 0)}
+        if minuto >= plano["por_minuto"] or dia >= plano["por_dia"]:
+            registrar(chave["id"], rota, 429)
+            espera = 60 if minuto >= plano["por_minuto"] else 3600
+            self.erro(429, "limite_excedido",
+                      f"Limite do plano {chave['plano']} atingido "
+                      f"({plano['por_minuto']}/minuto, {plano['por_dia']}/dia).",
+                      f"Espere {espera} segundos e tente de novo.",
+                      {**headers, "Retry-After": espera}, inicio)
+            return None, None
+        return chave, headers
+
+    def status_obj(self):
+        s = luma.stats
+        return {"ok": True, "ia": "Luma", "modelo": MODELO, "api_versao": API_VERSAO,
+                "livros_lidos": s.get("livros"), "meta_livros": s.get("meta_livros"),
+                "livros_por_idioma": s.get("livros_por_idioma"),
+                "palavras_lidas": s.get("palavras_lidas"),
+                "artigos_internet": s.get("artigos_internet"),
+                "respostas_ensinadas": s.get("respostas_diretas"),
+                "intencoes": s.get("intencoes")}
+
+    # ------------------------------------------------------------ métodos
+    def do_OPTIONS(self):
+        self.enviar(204, {}, inicio=time.time())
+
+    def do_HEAD(self):
+        self.do_GET()
+
     def do_GET(self):
-        if self.path in ("/", "/v1/status"):
-            return self.enviar(200, {"ok": True, "ia": "Luma", "livros_lidos": luma.stats.get("livros"),
-                "meta_livros": luma.stats.get("meta_livros"), "palavras_lidas": luma.stats.get("palavras_lidas"),
-                "artigos_internet": luma.stats.get("artigos_internet")})
-        if self.path == "/v1/uso":
-            chave = autenticar(self)
-            if not chave: return self.enviar(401, {"erro": "Chave inválida ou ausente. Use o header X-API-Key."})
-            c = db(); agora = int(time.time())
-            total = c.execute("SELECT COUNT(*) n FROM uso WHERE chave_id=?", (chave["id"],)).fetchone()["n"]
-            hoje = c.execute("SELECT COUNT(*) n FROM uso WHERE chave_id=? AND ts>?", (chave["id"], agora-86400)).fetchone()["n"]
-            c.close()
-            return self.enviar(200, {"nome": chave["nome"], "plano": chave["plano"],
-                "limites": PLANOS[chave["plano"]], "requisicoes_total": total, "requisicoes_24h": hoje})
-        if self.path == "/v1/chaves":
-            if not ADMIN or self.headers.get("X-Admin-Key") != ADMIN:
-                return self.enviar(403, {"erro": "Só o dono (X-Admin-Key) lista chaves."})
-            c = db(); rows = [dict(r) for r in c.execute(
-                "SELECT id,nome,prefixo,plano,criada_em,revogada FROM chaves ORDER BY id DESC")]
-            c.close(); return self.enviar(200, {"chaves": rows})
-        return self.enviar(404, {"erro": "Endpoint não existe. Veja o README."})
-    def do_POST(self):
-        if self.path == "/v1/chat":
-            chave = autenticar(self)
-            if not chave: return self.enviar(401, {"erro": "Chave inválida ou ausente. Use o header X-API-Key: luma_..."})
-            erro = limite_excedido(chave)
-            if erro:
-                registrar(chave["id"], "/v1/chat", 429)
-                return self.enviar(429, {"erro": erro})
-            dados = self.corpo_json(); msg = str(dados.get("mensagem", "")).strip()
-            # Histórico opcional da conversa:
-            # {"mensagem": "...", "historico": [{"role": "user", "content": "..."},
-            #                                   {"role": "assistant", "content": "..."}]}
-            # Aceita também "messages" (estilo OpenAI) e "papel"/"conteudo".
-            hist = dados.get("historico") or dados.get("messages") or []
-            turnos = []
-            if isinstance(hist, list):
-                for item in hist[-20:]:
-                    if not isinstance(item, dict): continue
-                    papel = str(item.get("role") or item.get("papel") or "").lower()
-                    texto = str(item.get("content") or item.get("conteudo") or "").strip()[:1000]
-                    if papel in ("user", "usuario", "assistant", "assistente") and texto:
-                        turnos.append((papel, texto))
-            if not msg and turnos:
-                ultimas = [t for p, t in turnos if p in ("user", "usuario")]
-                if ultimas: msg = ultimas[-1]
-            if not msg: return self.enviar(400, {"erro": 'Envie {"mensagem": "sua pergunta"}'})
-            # Pergunta curta que depende do contexto ("e ele?", "por quê?",
-            # "continua") é respondida junto da última pergunta do usuário.
-            palavras = msg.lower().replace("?", " ").split()
-            referencias = {"ele", "ela", "isso", "aquilo", "disso", "dele", "dela",
-                           "esse", "essa", "continua", "porque", "porquê"}
-            contexto_usado = False
-            pergunta = msg
-            anteriores = [t for p, t in turnos if p in ("user", "usuario") and t != msg]
-            if anteriores and (len(palavras) <= 4 or referencias.intersection(palavras)):
-                pergunta = anteriores[-1] + " " + msg
-                contexto_usado = True
-            r = luma.responder(pergunta[:2000]); registrar(chave["id"], "/v1/chat", 200)
-            r["contexto_usado"] = contexto_usado
-            return self.enviar(200, r)
-        if self.path == "/v1/chaves":
-            dados = self.corpo_json()
-            eh_dono = bool(ADMIN) and self.headers.get("X-Admin-Key") == ADMIN
-            if eh_dono:
-                plano = dados.get("plano", "gratis")
-                if plano not in PLANOS: return self.enviar(400, {"erro": "plano deve ser gratis ou pro"})
-                return self.enviar(201, criar_chave(str(dados.get("nome", "sem nome"))[:60], plano))
-            # Criação pública de chave GRÁTIS (pra quem vai usar a API gerar a
-            # própria chave sem depender do painel). Anti-abuso: máx. 3
-            # chaves por IP a cada 24h. Plano é sempre gratis aqui.
-            ip = ip_cliente(self); agora = int(time.time())
-            c = db()
-            recentes = c.execute("SELECT COUNT(*) n FROM criacoes_ip WHERE ip=? AND ts>?",
-                                 (ip, agora - 86400)).fetchone()["n"]
-            if recentes >= 3:
+        inicio = time.time(); rota = self._rota()
+        try:
+            if rota in ("/", "/health", "/v1/status"):
+                return self.enviar(200, self.status_obj(), inicio=inicio)
+            if rota == "/v1/models":
+                info = modelo_info()
+                alias = dict(info, id=MODELO_ALIAS, aliases=[MODELO])
+                return self.enviar(200, {"object": "list", "data": [info, alias]},
+                                   inicio=inicio)
+            if rota.startswith("/v1/models/"):
+                nome = rota.rsplit("/", 1)[-1]
+                if nome in MODELOS_ACEITOS:
+                    return self.enviar(200, modelo_info(), inicio=inicio)
+                return self.erro(404, "modelo_desconhecido",
+                                 f"Modelo '{nome}' não existe nesta API.",
+                                 f"Use o modelo '{MODELO}'. Veja GET /v1/models.",
+                                 inicio=inicio)
+            if rota == "/v1/uso":
+                chave, headers = self.exigir_chave(rota, inicio)
+                if not chave: return
+                minuto, dia = uso_atual(chave)
+                c = db()
+                total = c.execute("SELECT COUNT(*) n FROM uso WHERE chave_id=?",
+                                  (chave["id"],)).fetchone()["n"]
                 c.close()
-                return self.enviar(429, {"erro": "Limite de 3 chaves grátis por dia neste IP atingido. "
-                                                 "Use uma chave que você já criou ou tente amanhã."})
-            c.execute("INSERT INTO criacoes_ip(ip,ts) VALUES(?,?)", (ip, agora)); c.commit(); c.close()
-            return self.enviar(201, criar_chave(str(dados.get("nome", "sem nome"))[:60], "gratis"))
-        return self.enviar(404, {"erro": "Endpoint não existe. Veja o README."})
+                return self.enviar(200, {"nome": chave["nome"], "plano": chave["plano"],
+                    "modelo": MODELO, "limites": PLANOS[chave["plano"]],
+                    "requisicoes_total": total, "requisicoes_24h": dia,
+                    "requisicoes_ultimo_minuto": minuto}, headers, inicio)
+            if rota == "/v1/chaves":
+                if not ADMIN or self.headers.get("X-Admin-Key") != ADMIN:
+                    return self.erro(403, "sem_permissao",
+                                     "Só o dono lista as chaves.",
+                                     "Use o header X-Admin-Key do dono, ou crie uma "
+                                     "chave grátis com POST /v1/chaves.", inicio=inicio)
+                c = db()
+                rows = [dict(r) for r in c.execute(
+                    "SELECT id,nome,prefixo,plano,criada_em,revogada FROM chaves ORDER BY id DESC")]
+                c.close()
+                return self.enviar(200, {"chaves": rows}, inicio=inicio)
+            if rota in ROTAS:
+                return self.erro(405, "metodo_nao_permitido",
+                                 f"{rota} não aceita GET.",
+                                 f"Métodos aceitos: {', '.join(sorted(ROTAS[rota]))}.",
+                                 {"Allow": ", ".join(sorted(ROTAS[rota]))}, inicio)
+            return self.erro(404, "rota_desconhecida", f"A rota {rota} não existe.",
+                             "Rotas: GET /v1/status, GET /v1/models, POST /v1/chat, "
+                             "POST /v1/chat/completions, POST /v1/chaves.", inicio=inicio)
+        except Exception:
+            traceback.print_exc()
+            return self.erro(500, "erro_interno", "Erro interno do servidor.",
+                             "Tente de novo em alguns segundos.", inicio=inicio)
+
+    def do_POST(self):
+        inicio = time.time(); rota = self._rota()
+        try:
+            if rota in ("/v1/chat", "/v1/chat/completions", "/v1/completions"):
+                return self._chat(rota, inicio)
+            if rota == "/v1/chaves":
+                return self._criar_chave(inicio)
+            if rota in ROTAS:
+                return self.erro(405, "metodo_nao_permitido",
+                                 f"{rota} não aceita POST.",
+                                 f"Métodos aceitos: {', '.join(sorted(ROTAS[rota]))}.",
+                                 {"Allow": ", ".join(sorted(ROTAS[rota]))}, inicio)
+            return self.erro(404, "rota_desconhecida", f"A rota {rota} não existe.",
+                             "Rotas: GET /v1/status, GET /v1/models, POST /v1/chat, "
+                             "POST /v1/chat/completions, POST /v1/chaves.", inicio=inicio)
+        except Exception:
+            traceback.print_exc()
+            return self.erro(500, "erro_interno", "Erro interno do servidor.",
+                             "Tente de novo em alguns segundos.", inicio=inicio)
+
     def do_DELETE(self):
-        if self.path.startswith("/v1/chaves/"):
-            if not ADMIN or self.headers.get("X-Admin-Key") != ADMIN:
-                return self.enviar(403, {"erro": "Só o dono (X-Admin-Key) revoga chaves."})
-            kid = self.path.rsplit("/", 1)[-1]
-            c = db(); c.execute("UPDATE chaves SET revogada=1 WHERE id=?", (kid,)); c.commit(); c.close()
-            return self.enviar(200, {"ok": True, "revogada": kid})
-        return self.enviar(404, {"erro": "Endpoint não existe."})
+        inicio = time.time(); rota = self._rota()
+        try:
+            if rota.startswith("/v1/chaves/"):
+                if not ADMIN or self.headers.get("X-Admin-Key") != ADMIN:
+                    return self.erro(403, "sem_permissao",
+                                     "Só o dono revoga chaves.",
+                                     "Use o header X-Admin-Key do dono.", inicio=inicio)
+                kid = rota.rsplit("/", 1)[-1]
+                if not kid.isdigit():
+                    return self.erro(400, "id_invalido", "O id da chave precisa ser número.",
+                                     "Exemplo: DELETE /v1/chaves/3.", inicio=inicio)
+                c = db()
+                cur = c.execute("UPDATE chaves SET revogada=1 WHERE id=?", (int(kid),))
+                c.commit(); mudou = cur.rowcount; c.close()
+                if not mudou:
+                    return self.erro(404, "chave_desconhecida",
+                                     f"Não existe chave com id {kid}.",
+                                     "Liste as chaves com GET /v1/chaves (dono).",
+                                     inicio=inicio)
+                return self.enviar(200, {"ok": True, "revogada": int(kid)}, inicio=inicio)
+            return self.erro(404, "rota_desconhecida", f"A rota {rota} não existe.",
+                             "Veja GET /v1/models ou o README.", inicio=inicio)
+        except Exception:
+            traceback.print_exc()
+            return self.erro(500, "erro_interno", "Erro interno do servidor.",
+                             "Tente de novo em alguns segundos.", inicio=inicio)
+
+    # outros métodos -> 405 padronizado em vez de 501 do BaseHTTPRequestHandler
+    def _metodo_errado(self):
+        inicio = time.time(); rota = self._rota()
+        aceitos = ROTAS.get(rota)
+        if aceitos:
+            return self.erro(405, "metodo_nao_permitido",
+                             f"{rota} não aceita {self.command}.",
+                             f"Métodos aceitos: {', '.join(sorted(aceitos))}.",
+                             {"Allow": ", ".join(sorted(aceitos))}, inicio)
+        return self.erro(404, "rota_desconhecida", f"A rota {rota} não existe.",
+                         "Veja GET /v1/models ou o README.", inicio=inicio)
+    do_PUT = _metodo_errado
+    do_PATCH = _metodo_errado
+
+    # ------------------------------------------------------------ ações
+    def _criar_chave(self, inicio):
+        dados, falha = self.corpo_json()
+        if falha:
+            return self.erro(falha[0], falha[1], falha[2], falha[3], inicio=inicio)
+        nome = str(dados.get("nome") or dados.get("name") or "sem nome")[:60]
+        eh_dono = bool(ADMIN) and self.headers.get("X-Admin-Key") == ADMIN
+        if eh_dono:
+            plano = dados.get("plano") or dados.get("plan") or "gratis"
+            if plano not in PLANOS:
+                return self.erro(400, "plano_invalido", "Plano deve ser 'gratis' ou 'pro'.",
+                                 'Exemplo: {"nome": "cliente", "plano": "pro"}.',
+                                 inicio=inicio)
+            return self.enviar(201, criar_chave(nome, plano), inicio=inicio)
+        # Criação pública de chave GRÁTIS. Anti-abuso: 3 chaves/IP/24h.
+        ip = ip_cliente(self); agora = int(time.time())
+        c = db()
+        recentes = c.execute("SELECT COUNT(*) n FROM criacoes_ip WHERE ip=? AND ts>?",
+                             (ip, agora - 86400)).fetchone()["n"]
+        if recentes >= 3:
+            c.close()
+            return self.erro(429, "limite_chaves",
+                             "Limite de 3 chaves grátis por dia neste IP atingido.",
+                             "Use uma chave que você já criou ou tente amanhã.",
+                             {"Retry-After": 3600}, inicio)
+        c.execute("INSERT INTO criacoes_ip(ip,ts) VALUES(?,?)", (ip, agora))
+        c.commit(); c.close()
+        return self.enviar(201, criar_chave(nome, "gratis"), inicio=inicio)
+
+    def _chat(self, rota, inicio):
+        chave, headers = self.exigir_chave(rota, inicio)
+        if not chave:
+            return
+        dados, falha = self.corpo_json()
+        if falha:
+            registrar(chave["id"], rota, falha[0])
+            return self.erro(falha[0], falha[1], falha[2], falha[3], headers, inicio)
+        modelo_pedido = str(dados.get("model") or dados.get("modelo") or MODELO)
+        if modelo_pedido not in MODELOS_ACEITOS:
+            registrar(chave["id"], rota, 400)
+            return self.erro(400, "modelo_desconhecido",
+                             f"Modelo '{modelo_pedido}' não existe nesta API.",
+                             f"Use \"model\": \"{MODELO}\". Veja GET /v1/models.",
+                             headers, inicio)
+        msg, turnos = extrair_conversa(dados)
+        if not msg:
+            registrar(chave["id"], rota, 400)
+            return self.erro(400, "mensagem_vazia", "Nenhuma mensagem foi enviada.",
+                             'Envie {"mensagem": "oi"} ou, no formato OpenAI, '
+                             '{"model": "luma", "messages": [{"role": "user", "content": "oi"}]}.',
+                             headers, inicio)
+        r = responder_com_contexto(msg, turnos)
+        registrar(chave["id"], rota, 200)
+
+        if rota == "/v1/chat":
+            return self.enviar(200, r, headers, inicio)
+
+        # Formato OpenAI (/v1/chat/completions e /v1/completions)
+        texto = r["resposta"]
+        uso = {"prompt_tokens": max(len(msg.split()), 1),
+               "completion_tokens": max(len(texto.split()), 1)}
+        uso["total_tokens"] = uso["prompt_tokens"] + uso["completion_tokens"]
+        if dados.get("stream"):
+            return self._stream_openai(rota, texto, headers, inicio)
+        if rota == "/v1/completions":
+            corpo = {"id": "cmpl-" + secrets.token_hex(12), "object": "text_completion",
+                     "created": int(time.time()), "model": MODELO,
+                     "choices": [{"text": texto, "index": 0, "finish_reason": "stop"}],
+                     "usage": uso}
+        else:
+            corpo = {"id": "chatcmpl-" + secrets.token_hex(12),
+                     "object": "chat.completion", "created": int(time.time()),
+                     "model": MODELO,
+                     "choices": [{"index": 0,
+                                  "message": {"role": "assistant", "content": texto},
+                                  "finish_reason": "stop"}],
+                     "usage": uso,
+                     "luma": {"intencao": r.get("intencao"),
+                              "confianca": r.get("confianca"),
+                              "fonte": r.get("fonte"),
+                              "contexto_usado": r.get("contexto_usado")}}
+        return self.enviar(200, corpo, headers, inicio)
+
+    def _stream_openai(self, rota, texto, headers, inicio):
+        """Streaming SSE estilo OpenAI: um chunk com o texto + [DONE]."""
+        cid = ("chatcmpl-" if rota == "/v1/chat/completions" else "cmpl-") + secrets.token_hex(12)
+        criado = int(time.time())
+        if rota == "/v1/chat/completions":
+            chunk = {"id": cid, "object": "chat.completion.chunk", "created": criado,
+                     "model": MODELO,
+                     "choices": [{"index": 0,
+                                  "delta": {"role": "assistant", "content": texto},
+                                  "finish_reason": None}]}
+            fim = {"id": cid, "object": "chat.completion.chunk", "created": criado,
+                   "model": MODELO,
+                   "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+        else:
+            chunk = {"id": cid, "object": "text_completion", "created": criado,
+                     "model": MODELO,
+                     "choices": [{"text": texto, "index": 0, "finish_reason": None}]}
+            fim = {"id": cid, "object": "text_completion", "created": criado,
+                   "model": MODELO,
+                   "choices": [{"text": "", "index": 0, "finish_reason": "stop"}]}
+        corpo = (f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                 f"data: {json.dumps(fim, ensure_ascii=False)}\n\n"
+                 "data: [DONE]\n\n").encode()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers",
+                             "Content-Type, X-API-Key, Authorization, X-Admin-Key")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS, HEAD")
+            for k, v in headers.items():
+                self.send_header(k, str(v))
+            self.send_header("Content-Length", str(len(corpo)))
+            self.end_headers()
+            self.wfile.write(corpo)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        self._log(200, inicio)
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "criar-chave":
         print(json.dumps(criar_chave(sys.argv[2] if len(sys.argv) > 2 else "teste",
-              sys.argv[3] if len(sys.argv) > 3 else "gratis"), ensure_ascii=False, indent=1)); sys.exit()
+              sys.argv[3] if len(sys.argv) > 3 else "gratis"), ensure_ascii=False, indent=1))
+        sys.exit()
     porta = int(sys.argv[1]) if len(sys.argv) > 1 else int(os.environ.get("PORT", "8791"))
-    print(f"API da Luma em http://localhost:{porta}  (admin {'ligado' if ADMIN else 'DESLIGADO: defina LUMA_ADMIN_KEY'})")
+    print(f"API da Luma (modelo {MODELO}, v{API_VERSAO}) em http://localhost:{porta} "
+          f"(admin {'ligado' if ADMIN else 'DESLIGADO: defina LUMA_ADMIN_KEY'})", flush=True)
     ThreadingHTTPServer(("0.0.0.0", porta), H).serve_forever()
