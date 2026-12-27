@@ -16,9 +16,19 @@ Criar uma chave sem servidor: `python3 servidor.py criar-chave "nome da pessoa" 
 | GET | `/v1/status` | qualquer um | livros lidos, meta, palavras |
 | POST | `/v1/chat` | chave | `{"mensagem":"oi"}` → `{"resposta":..., "intencao":..., "confianca":..., "fonte":...}` |
 | GET | `/v1/uso` | chave | plano, limites e requisições da chave |
-| POST | `/v1/chaves` | dono (`X-Admin-Key`) | cria chave `luma_...` (aparece uma vez só) |
+| POST | `/v1/chaves` | qualquer um | cria chave **grátis** `luma_...` (aparece uma vez só; máx. 3/dia por IP). Com `X-Admin-Key` do dono, pode escolher o plano |
 | GET | `/v1/chaves` | dono | lista chaves (prefixo, plano, revogada) |
 | DELETE | `/v1/chaves/<id>` | dono | revoga a chave |
+
+## Pegar sua chave grátis
+```bash
+curl -X POST https://luma-api-beiv.onrender.com/v1/chaves \
+  -H "Content-Type: application/json" -d '{"nome":"meu site"}'
+```
+Resposta: `{"id":..., "plano":"gratis", "chave":"luma_...", ...}` — a chave
+aparece **uma vez só**, guarde na hora. Limite anti-abuso: 3 chaves por IP
+a cada 24h. Atenção: chave criada no painel/Space da Luma API **não** vale
+neste servidor (são bancos separados) — gere a chave aqui, neste endereço.
 
 Autenticação: header `X-API-Key: luma_...` ou `Authorization: Bearer luma_...`.
 No banco (`luma_api.db`, SQLite) fica só o **hash SHA-256** da chave, nunca a chave em claro.

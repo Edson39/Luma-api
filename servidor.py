@@ -18,7 +18,14 @@ def db():
       criada_em INTEGER, revogada INTEGER DEFAULT 0)""")
     c.execute("""CREATE TABLE IF NOT EXISTS uso(
       id INTEGER PRIMARY KEY, chave_id INTEGER, ts INTEGER, endpoint TEXT, status INTEGER)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS criacoes_ip(
+      id INTEGER PRIMARY KEY, ip TEXT, ts INTEGER)""")
     return c
+
+def ip_cliente(handler):
+    # Atrás do Render/Cloudflare o IP real vem no X-Forwarded-For.
+    fwd = handler.headers.get("X-Forwarded-For", "")
+    return (fwd.split(",")[0].strip() if fwd else handler.client_address[0])[:64]
 
 def hash_chave(chave): return hashlib.sha256(chave.encode()).hexdigest()
 
@@ -134,12 +141,25 @@ class H(BaseHTTPRequestHandler):
             r["contexto_usado"] = contexto_usado
             return self.enviar(200, r)
         if self.path == "/v1/chaves":
-            if not ADMIN or self.headers.get("X-Admin-Key") != ADMIN:
-                return self.enviar(403, {"erro": "Só o dono (X-Admin-Key) cria chaves."})
             dados = self.corpo_json()
-            plano = dados.get("plano", "gratis")
-            if plano not in PLANOS: return self.enviar(400, {"erro": "plano deve ser gratis ou pro"})
-            return self.enviar(201, criar_chave(str(dados.get("nome", "sem nome"))[:60], plano))
+            eh_dono = bool(ADMIN) and self.headers.get("X-Admin-Key") == ADMIN
+            if eh_dono:
+                plano = dados.get("plano", "gratis")
+                if plano not in PLANOS: return self.enviar(400, {"erro": "plano deve ser gratis ou pro"})
+                return self.enviar(201, criar_chave(str(dados.get("nome", "sem nome"))[:60], plano))
+            # Criação pública de chave GRÁTIS (pra quem vai usar a API gerar a
+            # própria chave sem depender do painel). Anti-abuso: máx. 3
+            # chaves por IP a cada 24h. Plano é sempre gratis aqui.
+            ip = ip_cliente(self); agora = int(time.time())
+            c = db()
+            recentes = c.execute("SELECT COUNT(*) n FROM criacoes_ip WHERE ip=? AND ts>?",
+                                 (ip, agora - 86400)).fetchone()["n"]
+            if recentes >= 3:
+                c.close()
+                return self.enviar(429, {"erro": "Limite de 3 chaves grátis por dia neste IP atingido. "
+                                                 "Use uma chave que você já criou ou tente amanhã."})
+            c.execute("INSERT INTO criacoes_ip(ip,ts) VALUES(?,?)", (ip, agora)); c.commit(); c.close()
+            return self.enviar(201, criar_chave(str(dados.get("nome", "sem nome"))[:60], "gratis"))
         return self.enviar(404, {"erro": "Endpoint não existe. Veja o README."})
     def do_DELETE(self):
         if self.path.startswith("/v1/chaves/"):
