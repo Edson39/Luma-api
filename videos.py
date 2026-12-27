@@ -9,8 +9,10 @@ Dois caminhos, sempre honestos na resposta ("fonte"/"aviso"):
    pelo dono em enter.pollinations.ai), a Luma tenta gerar o vídeo lá.
 2. Animação própria da Luma (reserva que funciona sempre): ela gera a
    imagem (IA gratuita de imagem ou desenho procedural dela) e ANIMA de
-   verdade — movimento de câmera (zoom/pan suave estilo cinema), partículas
-   de luz, legenda com o pedido e assinatura. Se a imagem cair no desenho
+   verdade — parallax com profundidade real estimada por Depth Anything
+   V2 Small (parallax_real.py; sem o modelo/onnxruntime cai pra heurística
+   própria), partículas de luz, legenda com o pedido e assinatura. Se a
+   imagem cair no desenho
    dela, a cena é desenhada quadro a quadro com elementos se mexendo
    (sol subindo, nuvens andando, mar ondulando, moto atravessando a tela).
 
@@ -18,7 +20,7 @@ Saída: MP4 (H.264) codificado com ffmpeg (do sistema ou do pacote
 imageio-ffmpeg). Sem ffmpeg/Pillow, devolve GIF animado ou SVG animado —
 nunca vídeo quebrado. Não é Sora nem o vídeo do ChatGPT.
 """
-import base64, io, math, os, random, re, shutil, subprocess, tempfile, time
+import base64, io, math, os, random, re, shutil, subprocess, tempfile, threading, time
 import urllib.parse, urllib.request
 
 from imagens import (criar_imagem, interpretar, traduzir_prompt, _sem_acento, CEUS)
@@ -26,6 +28,10 @@ from imagens import (criar_imagem, interpretar, traduzir_prompt, _sem_acento, CE
 W, H, FPS = 768, 576, 24  # leve pro Render grátis (512 MB), 24fps = cinema
 FONTE_IA_VIDEO = "Pollinations.ai (modelo de vídeo externo ligado à Luma)"
 FONTE_ANIMACAO = "animação da própria Luma (imagem animada por ela)"
+BASE = os.path.dirname(os.path.abspath(__file__))
+# Um vídeo por vez: no Render grátis (512 MB) dois renders juntos estouram
+# a memória. Quem chegar depois espera na fila (a requisição fica aberta).
+_TRAVA_VIDEO = threading.Lock()
 
 
 def eh_pedido_video(texto):
@@ -51,7 +57,7 @@ def gerar_video_ia(prompt, duracao=4, timeout=240):
            f"?model=wan-fast&duration={max(2, min(int(duracao), 8))}&aspectRatio=4:3")
     try:
         req = urllib.request.Request(url, headers={
-            "User-Agent": "Luma-API/1.3", "Authorization": "Bearer " + chave})
+            "User-Agent": "Luma-API/2.0", "Authorization": "Bearer " + chave})
         opener = urllib.request.build_opener(urllib.request.ProxyHandler())
         with opener.open(req, timeout=timeout) as resp:
             dados = resp.read(30 * 1024 * 1024)
@@ -112,13 +118,17 @@ def _ceu(desenho_img, ceu):
     return d
 
 
-def _legenda(img, prompt, progresso):
-    """Barra inferior com o pedido + assinatura, entrando suave."""
-    from PIL import Image, ImageDraw
+def _texto_legenda(prompt):
     texto = (prompt or "").strip()
     texto = re.sub(r"^(cria|faz|gera|monta|anima)\s+(um\s+)?(vídeo|video|filme|clipe)\s+(de\s+|da\s+|do\s+)?",
                    "", texto, flags=re.I).strip(" .") or "Vídeo da Luma"
-    texto = texto[0].upper() + texto[1:]
+    return texto[0].upper() + texto[1:]
+
+
+def _legenda(img, prompt, progresso):
+    """Barra inferior com o pedido + assinatura, entrando suave."""
+    from PIL import Image, ImageDraw
+    texto = _texto_legenda(prompt)
     alfa = int(190 * min(1.0, progresso * 4))
     camada = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(camada)
@@ -453,7 +463,7 @@ def _codificar_mp4(quadros):
             return f.read()
 
 
-def criar_video(prompt, seed=None, duracao=5, esperar=False, forcar_desenho=False):
+def _criar_video(prompt, seed=None, duracao=5, esperar=False, forcar_desenho=False):
     """IA de vídeo externa (se houver chave) -> animação própria da Luma."""
     duracao = max(3, min(int(duracao or 5), 8))
     if not forcar_desenho:
@@ -496,7 +506,19 @@ def criar_video(prompt, seed=None, duracao=5, esperar=False, forcar_desenho=Fals
                 "fonte": FONTE_ANIMACAO,
                 "aviso": "Animação feita pela própria Luma (SVG animado)."}
     total = FPS * duracao
-    parallax = _preparar_parallax(base) if base is not None else None
+    cena_real = None
+    if base is not None:
+        try:
+            from parallax_real import preparar_cena
+            caminho = os.environ.get(
+                "LUMA_MODELO_PROFUNDIDADE",
+                os.path.join(BASE, "modelos",
+                             "depth-anything-v2-small-quantized.onnx"))
+            cena_real = preparar_cena(base, caminho, W, H)
+        except Exception:
+            cena_real = None  # qualquer falha: heurística atual, sem quebrar
+    parallax = (_preparar_parallax(base)
+                if base is not None and cena_real is None else None)
 
     def gerar_quadros():
         # Gerador: um quadro por vez direto pro ffmpeg (não guarda todos na
@@ -506,6 +528,12 @@ def criar_video(prompt, seed=None, duracao=5, esperar=False, forcar_desenho=Fals
             progresso = i / max(total - 1, 1)
             t = i / FPS
             rng = random.Random(semente)  # mesma cena em todo quadro
+            if cena_real is not None:
+                from parallax_real import quadro_cena
+                # já traz fade + legenda + assinatura próprios
+                yield quadro_cena(cena_real, i, total,
+                                  _texto_legenda(prompt), FPS)
+                continue
             if base is not None:
                 q = _quadro_foto(base, rng, t, progresso, parallax)
             else:
@@ -525,8 +553,12 @@ def criar_video(prompt, seed=None, duracao=5, esperar=False, forcar_desenho=Fals
         quadros[0].save(buf, "GIF", save_all=True, append_images=quadros[1:],
                         duration=int(1000 / FPS), loop=0)
         dados, formato = buf.getvalue(), "gif"
+    tecnica = ("parallax 3D com profundidade real estimada por IA "
+               "(Depth Anything V2 Small): o assunto anda num ritmo, o fundo "
+               "noutro" if cena_real is not None else
+               "parallax 3D (câmera orbitando, perto anda mais que longe)")
     aviso = ("Vídeo animado pela própria Luma: ela gerou a imagem e animou com "
-             "parallax 3D (câmera orbitando, perto anda mais que longe) e legenda. "
+             + tecnica + " e legenda. "
              "Não é vídeo de IA tipo Sora/ChatGPT — "
              "a IA de vídeo externa hoje exige chave; com uma chave gratuita do "
              "Pollinations no servidor, ela passa a gerar vídeo de IA de verdade.")
@@ -538,6 +570,13 @@ def criar_video(prompt, seed=None, duracao=5, esperar=False, forcar_desenho=Fals
         "interpretacao": plano, "fonte": FONTE_ANIMACAO,
         "fonte_imagem": fonte_img, "aviso": aviso,
     }
+
+
+def criar_video(prompt, seed=None, duracao=5, esperar=False, forcar_desenho=False):
+    """Um vídeo por vez (memória do Render grátis); os demais esperam."""
+    with _TRAVA_VIDEO:
+        return _criar_video(prompt, seed=seed, duracao=duracao,
+                            esperar=esperar, forcar_desenho=forcar_desenho)
 
 
 if __name__ == "__main__":

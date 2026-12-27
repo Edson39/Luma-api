@@ -1,14 +1,18 @@
-# API da Luma 📚
+# API da Luma 5.0 📚
 
 API da nossa IA treinada do zero com livros de domínio público, pra outras
 pessoas usarem nos sites e apps delas. Sem dependências: só Python 3.
 
 **Endereço público:** https://luma-api-beiv.onrender.com
-**Modelo:** `luma` (alias `luma-1.0`) — IA própria, **não é OpenAI nem Gemini**.
-Treinada com 3.368 livros/textos de domínio público (971 pt + 871 es +
-1.526 en; fontes: Project Gutenberg, Wikisource PT e Internet Archive),
-3.271 artigos da Wikipédia PT, 211 milhões de palavras e 9.728 respostas
-ensinadas por equipes de agentes (incluindo linguagens de programação:
+**Modelo principal:** `luma-5.0` (aliases aceitos: `luma` e `luma-1.0` —
+quem já usava continua funcionando sem mudar nada) · **API v2.0.0**.
+IA própria, **não é OpenAI nem Gemini**.
+Treinada com livros/textos de domínio público (fontes: Project Gutenberg,
+Wikisource PT e Internet Archive), artigos da Wikipédia PT, centenas de
+milhões de palavras e respostas ensinadas por equipes de agentes — os
+números exatos e atuais estão em `GET /v1/status` (o cérebro continua
+crescendo; na última medição: 3.973 livros/textos, 3.771 artigos,
+254 milhões de palavras e 13.544 respostas ensinadas) (incluindo linguagens de programação:
 Python, JavaScript, Java, C, C++, C#, PHP, Go, Rust, Kotlin, Swift,
 HTML/CSS e SQL). Também faz contas, porcentagem, juros simples, conversão
 de unidades, data/hora, gera senha, sorteia número, traduz frases comuns
@@ -34,18 +38,18 @@ curl -X POST https://luma-api-beiv.onrender.com/v1/chat \
 ```bash
 curl -X POST https://luma-api-beiv.onrender.com/v1/chat/completions \
   -H "Authorization: Bearer luma_SUA_CHAVE" -H "Content-Type: application/json" \
-  -d '{"model":"luma","messages":[{"role":"user","content":"oi"}]}'
+  -d '{"model":"luma-5.0","messages":[{"role":"user","content":"oi"}]}'
 ```
 
 ## Endpoints
 | Método | Rota | Quem | O que faz |
 |---|---|---|---|
 | GET | `/`, `/health`, `/v1/status` | qualquer um | status, modelo, livros lidos |
-| GET | `/v1/models` | qualquer um | lista o modelo `luma` (formato OpenAI) |
-| GET | `/v1/models/luma` | qualquer um | detalhes do modelo |
+| GET | `/v1/models` | qualquer um | lista `luma-5.0` + aliases `luma`/`luma-1.0` (formato OpenAI) |
+| GET | `/v1/models/luma-5.0` | qualquer um | detalhes do modelo (aliases também) |
 | POST | `/v1/chat` | chave | `{"mensagem":"oi"}` → `{"resposta":..., "intencao":..., "confianca":..., "fonte":...}` |
-| POST | `/v1/chat/completions` | chave | formato OpenAI: `{"model":"luma","messages":[...]}` → `choices[0].message.content` (aceita `"stream": true`) |
-| POST | `/v1/completions` | chave | formato OpenAI antigo: `{"model":"luma","prompt":"oi"}` |
+| POST | `/v1/chat/completions` | chave | formato OpenAI: `{"model":"luma-5.0","messages":[...]}` → `choices[0].message.content` (aceita `"stream": true`) |
+| POST | `/v1/completions` | chave | formato OpenAI antigo: `{"model":"luma-5.0","prompt":"oi"}` |
 | POST | `/v1/imagens` | chave | `{"prompt":"pôr do sol na praia"}` → imagem em `data[0].b64_json` (jpeg da IA gratuita ou svg procedural) |
 | POST | `/v1/videos` | chave | `{"prompt":"uma moto vermelha no sertão"}` → vídeo MP4 em `data[0].b64_json` (animação da Luma; ver abaixo) |
 | GET | `/v1/uso` | chave | plano, limites e requisições da chave |
@@ -96,10 +100,13 @@ funciona: a resposta traz o campo `video`.
 **Fonte honesta:** o vídeo é **animação feita pela própria Luma** — ela gera a
 imagem (IA gratuita de imagem ou desenho procedural dela, com elementos se
 mexendo: sol, nuvens, mar, moto atravessando a tela) e anima com **parallax
-3D** (câmera orbitando devagar; o que está perto anda mais que o longe, dando
-sensação de profundidade — técnica inspirada no DepthFlow, leve pra CPU),
-poeira em profundidade, varredura de luz, cor de cinema, legenda e
-assinatura, exportando MP4 a 24fps. Não é
+3D de profundidade real**: um modelo de estimativa de profundidade
+(Depth Anything V2 Small, Apache-2.0) separa o assunto do fundo e cada
+plano anda no seu ritmo, como uma câmera de verdade se mexendo na cena
+(sem o modelo disponível, cai pra heurística própria de profundidade).
+Poeira em profundidade, legenda e assinatura, MP4 a 24fps. Um vídeo por
+vez no servidor (memória do plano grátis): pedidos simultâneos esperam
+na fila. Não é
 vídeo de IA tipo Sora/ChatGPT: a IA de vídeo externa (Pollinations) hoje
 **exige chave** (sem chave responde 401). Se o dono criar uma chave gratuita
 em enter.pollinations.ai e colocar na variável `POLLINATIONS_API_KEY` do
@@ -110,9 +117,9 @@ com crédito à fonte na resposta, e cai pra animação dela se falhar.
 O chat aceita vários jeitos de mandar a pergunta:
 `{"mensagem": "..."}`, `{"message": "..."}`, `{"prompt": "..."}` ou
 `{"messages": [{"role": "user", "content": "..."}]}`.
-Histórico: campo `historico` (ou `messages`) com turnos
-`{"role": "user"|"assistant", "content": "..."}` — também aceita
-`papel`/`conteudo`. Pergunta curta que depende do contexto ("e ela?")
+Histórico **longo**: campo `historico` (ou `messages`) com até **100 turnos**
+`{"role": "user"|"assistant", "content": "..."}` (corpo até 1 MB) — também
+aceita `papel`/`conteudo`. Pergunta curta que depende do contexto ("e ela?")
 usa a última pergunta do usuário; a resposta traz `"contexto_usado": true/false`.
 
 ## Erros padronizados
@@ -124,7 +131,7 @@ Toda falha responde JSON no mesmo formato, com a dica de como consertar:
 ```
 Códigos: `400` validação (`mensagem_vazia`, `json_invalido`,
 `modelo_desconhecido`), `401` chave, `403` só dono, `404` rota/modelo,
-`405` método errado, `413` corpo maior que 256 KB, `429` limite
+`405` método errado, `413` corpo maior que 1 MB, `429` limite
 (com header `Retry-After`), `500` erro interno (sem vazar detalhes).
 
 ## Limites por plano
@@ -149,7 +156,7 @@ async function perguntar(texto) {
     method: "POST",
     headers: {"Content-Type": "application/json",
               "Authorization": "Bearer luma_SUA_CHAVE"},
-    body: JSON.stringify({model: "luma",
+    body: JSON.stringify({model: "luma-5.0",
       messages: [...historico, {role: "user", content: texto}]})
   });
   const d = await r.json();
@@ -166,7 +173,7 @@ Python:
 import requests
 r = requests.post("https://luma-api-beiv.onrender.com/v1/chat/completions",
     headers={"Authorization": "Bearer luma_SUA_CHAVE"},
-    json={"model": "luma", "messages": [{"role": "user", "content": "oi"}]})
+    json={"model": "luma-5.0", "messages": [{"role": "user", "content": "oi"}]})
 print(r.json()["choices"][0]["message"]["content"])
 ```
 
@@ -184,6 +191,30 @@ cd ~/workspace/luma-api
 LUMA_ADMIN_KEY=um-segredo-seu python3 servidor.py 8791
 python3 testar_api.py          # suíte de testes local
 python3 testar_api.py https://luma-api-beiv.onrender.com   # testes ao vivo
+```
+
+## Texto pronto pra colar no ChatGPT (ou em outra IA)
+Cole isto numa conversa pra outra IA entender e usar a API da Luma:
+
+```text
+Use a API da Luma 5.0, uma IA própria (não é OpenAI nem Gemini), treinada
+do zero com livros de domínio público + ensinamentos de agentes.
+Base: https://luma-api-beiv.onrender.com
+1) Gere uma chave grátis: POST /v1/chaves com {"nome":"meu app"}
+   (a chave luma_... aparece uma vez só; guarde).
+2) Chat no formato OpenAI: POST /v1/chat/completions com header
+   Authorization: Bearer luma_SUA_CHAVE e corpo
+   {"model":"luma-5.0","messages":[{"role":"user","content":"oi"}]}
+   (aliases "luma" e "luma-1.0" também funcionam; aceita histórico de
+   até 100 turnos e "stream": true).
+3) Imagem: POST /v1/imagens {"prompt":"..."} → data[0].b64_json
+   (IA gratuita externa Pollinations/Sana, com desenho próprio de reserva).
+4) Vídeo: POST /v1/videos {"prompt":"..."} → MP4 em data[0].b64_json
+   (animação própria da Luma com parallax de profundidade real; não é
+   vídeo de IA tipo Sora).
+Erros vêm como {"erro":{"codigo","mensagem","dica"}}. Limite grátis:
+10 req/min e 200/dia. CORS liberado. Status e números do cérebro:
+GET /v1/status. Modelos: GET /v1/models.
 ```
 
 ## Limites honestos

@@ -3,3 +3,6 @@
 Pillow>=10
 imageio-ffmpeg>=0.5
 numpy>=1.26
+# Profundidade real do parallax de vídeo (Depth Anything V2 Small).
+# Sem ele o vídeo cai pra heurística própria — não quebra.
+onnxruntime>=1.17

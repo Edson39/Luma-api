@@ -1,0 +1,4 @@
+luma_api.db
+__pycache__/
+*.pyc
+modelos/*.onnx

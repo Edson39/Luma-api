@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """API da Luma — servidor real, só biblioteca padrão do Python.
 
-Modelo: "luma" (alias "luma-1.0"), IA própria treinada do zero com livros
-de domínio público + ensinamentos das equipes de agentes. Não é OpenAI
-nem Gemini. Compatível com o formato OpenAI em /v1/chat/completions.
+Modelo principal: "luma-5.0" (aliases aceitos: "luma", "luma-1.0",
+"luma-1", "luma-latest" — todos apontam pro mesmo cérebro). IA própria
+treinada do zero com livros de domínio público + ensinamentos das
+equipes de agentes. Não é OpenAI nem Gemini. Imagem/vídeo vêm de
+serviços gratuitos externos e/ou animação própria (ver /v1/models).
+Compatível com o formato OpenAI em /v1/chat/completions.
 
 Uso: LUMA_ADMIN_KEY=segredo python3 servidor.py [porta]  (padrão 8791)
 """
@@ -17,40 +20,50 @@ from videos import criar_video, eh_pedido_video
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(BASE, "luma_api.db")
 ADMIN = os.environ.get("LUMA_ADMIN_KEY", "")
-API_VERSAO = "1.3.2"
-MODELO = "luma"
-MODELO_ALIAS = "luma-1.0"
-MODELOS_ACEITOS = {MODELO, MODELO_ALIAS, "luma-1", "luma-latest"}
+API_VERSAO = "2.0.0"  # Luma 5.0: modelo principal novo, aliases antigos mantidos
+MODELO = "luma-5.0"
+MODELO_ALIASES = ["luma", "luma-1.0"]
+MODELOS_ACEITOS = {MODELO, *MODELO_ALIASES, "luma-1", "luma-latest"}
 PLANOS = {"gratis": {"por_minuto": 10, "por_dia": 200},
           "pro": {"por_minuto": 60, "por_dia": 5000}}
-MAX_CORPO = 256 * 1024          # 256 KB por requisição
-MAX_MENSAGEM = 4000             # caracteres da pergunta
-MAX_HISTORICO = 20              # turnos usados do histórico
+MAX_CORPO = 1024 * 1024         # 1 MB por requisição (histórico longo)
+MAX_MENSAGEM = 8000             # caracteres da pergunta
+MAX_HISTORICO = 100             # turnos usados do histórico
+MAX_TURNO = 2000                # caracteres guardados por turno do histórico
 INICIO = int(time.time())
 
 # Cérebro carregado UMA vez na subida do servidor.
 luma = Luma()
 
 
-def modelo_info():
+def modelo_info(modelo_id=MODELO):
     s = luma.stats
     return {
-        "id": MODELO,
+        "id": modelo_id,
         "object": "model",
         "created": INICIO,
         "owned_by": "luma",
-        "aliases": [MODELO_ALIAS],
-        "descricao": ("IA própria treinada do zero com livros de domínio público "
-                      "(Project Gutenberg) e ensinamentos de equipes de agentes. "
-                      "Não é OpenAI, Gemini nem outro modelo de terceiros."),
-        "capacidades": ["chat em português", "histórico de conversa",
+        "aliases": [a for a in [MODELO, *MODELO_ALIASES] if a != modelo_id],
+        "modelo_principal": MODELO,
+        "descricao": ("Luma 5.0: IA própria treinada do zero com livros/textos "
+                      "de domínio público (Project Gutenberg, Wikisource PT, "
+                      "Internet Archive), artigos da Wikipédia PT e ensinamentos "
+                      "de equipes de agentes. Não é OpenAI, Gemini nem outro "
+                      "modelo de terceiros. Imagens vêm de IA gratuita externa "
+                      "(Pollinations/Sana) com desenho procedural próprio de "
+                      "reserva; vídeos são animação própria da Luma (parallax "
+                      "com profundidade estimada) ou, com chave no servidor, "
+                      "IA de vídeo externa gratuita."),
+        "capacidades": ["chat em português", "histórico longo de conversa (até 100 turnos)",
                         "respostas sobre os livros lidos", "contas simples",
                         "criar imagens (POST /v1/imagens): IA gratuita externa "
                         "Pollinations/Sana ligada à Luma, com desenho procedural "
                         "próprio de reserva",
                         "criar vídeos (POST /v1/videos): animação própria da "
-                        "Luma (imagem animada com câmera e legenda, MP4); com "
-                        "chave Pollinations no servidor, vídeo de IA externa",
+                        "Luma (parallax com profundidade real estimada por "
+                        "Depth Anything V2 Small quando disponível, senão "
+                        "heurística própria; MP4); com chave Pollinations "
+                        "no servidor, vídeo de IA externa",
                         "formato compatível com OpenAI (/v1/chat/completions)"],
         "limites": ["não sabe notícias de hoje", "não navega na internet",
                     "admite quando não sabe", "respostas curtas, sem texto longo"],
@@ -161,14 +174,14 @@ def extrair_conversa(dados):
     if isinstance(bruto, list):
         for item in bruto[-(MAX_HISTORICO + 1):]:
             if isinstance(item, str):
-                turnos.append(("user", item.strip()[:1000])); continue
+                turnos.append(("user", item.strip()[:MAX_TURNO])); continue
             if not isinstance(item, dict):
                 continue
             papel = str(item.get("role") or item.get("papel") or "user").lower()
             papel = {"usuario": "user", "usuário": "user", "assistente": "assistant",
                      "system": "system", "sistema": "system"}.get(papel, papel)
             texto = texto_de_conteudo(
-                item.get("content", item.get("conteudo", item.get("texto", "")))).strip()[:1000]
+                item.get("content", item.get("conteudo", item.get("texto", "")))).strip()[:MAX_TURNO]
             if papel in ("user", "assistant", "system") and texto:
                 turnos.append((papel, texto))
     msg = ""
@@ -195,19 +208,17 @@ REFERENCIAS = {"ele", "ela", "isso", "aquilo", "disso", "dele", "dela",
 
 
 def responder_com_contexto(msg, turnos):
-    palavras = msg.lower().replace("?", " ").split()
-    anteriores = [t for p, t in turnos if p == "user" and t != msg]
-    contexto = bool(anteriores and (len(palavras) <= 4 or REFERENCIAS.intersection(palavras)))
-    pergunta = (anteriores[-1] + " " + msg) if contexto else msg
+    # Luma 5.0: o cerebro usa o historico de verdade (follow-ups como
+    # "e ele?", "continua", "resume isso"); aqui so repassamos os turnos.
     try:
-        r = luma.responder(pergunta[:2000])
+        r = luma.responder(msg[:2000], historico=turnos[-12:])
         if not isinstance(r, dict) or not r.get("resposta"):
             raise ValueError("resposta vazia do cérebro")
     except Exception:
         traceback.print_exc()
         r = {"resposta": "Isso eu ainda não sei responder — pergunta de outro jeito?",
              "intencao": None, "confianca": 0.0, "fonte": None}
-    r["contexto_usado"] = contexto
+    r.setdefault("contexto_usado", bool(turnos))
     r["modelo"] = MODELO
     return r
 
@@ -340,7 +351,8 @@ class H(BaseHTTPRequestHandler):
 
     def status_obj(self):
         s = luma.stats
-        return {"ok": True, "ia": "Luma", "modelo": MODELO, "api_versao": API_VERSAO,
+        return {"ok": True, "ia": "Luma", "modelo": MODELO, "aliases": MODELO_ALIASES,
+                "api_versao": API_VERSAO,
                 "livros_lidos": s.get("livros"), "meta_livros": s.get("meta_livros"),
                 "livros_por_idioma": s.get("livros_por_idioma"),
                 "palavras_lidas": s.get("palavras_lidas"),
@@ -361,14 +373,13 @@ class H(BaseHTTPRequestHandler):
             if rota in ("/", "/health", "/v1/status"):
                 return self.enviar(200, self.status_obj(), inicio=inicio)
             if rota == "/v1/models":
-                info = modelo_info()
-                alias = dict(info, id=MODELO_ALIAS, aliases=[MODELO])
-                return self.enviar(200, {"object": "list", "data": [info, alias]},
+                dados = [modelo_info(MODELO)] + [modelo_info(a) for a in MODELO_ALIASES]
+                return self.enviar(200, {"object": "list", "data": dados},
                                    inicio=inicio)
             if rota.startswith("/v1/models/"):
                 nome = rota.rsplit("/", 1)[-1]
                 if nome in MODELOS_ACEITOS:
-                    return self.enviar(200, modelo_info(), inicio=inicio)
+                    return self.enviar(200, modelo_info(nome), inicio=inicio)
                 return self.erro(404, "modelo_desconhecido",
                                  f"Modelo '{nome}' não existe nesta API.",
                                  f"Use o modelo '{MODELO}'. Veja GET /v1/models.",
@@ -524,7 +535,7 @@ class H(BaseHTTPRequestHandler):
             registrar(chave["id"], rota, 400)
             return self.erro(400, "mensagem_vazia", "Nenhuma mensagem foi enviada.",
                              'Envie {"mensagem": "oi"} ou, no formato OpenAI, '
-                             '{"model": "luma", "messages": [{"role": "user", "content": "oi"}]}.',
+                             '{"model": "luma-5.0", "messages": [{"role": "user", "content": "oi"}]}.',
                              headers, inicio)
         r = responder_com_contexto(msg, turnos)
         if eh_pedido_video(msg):

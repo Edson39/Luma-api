@@ -55,6 +55,11 @@ TRADUCOES = {
     "feliz aniversario": ("happy birthday", "feliz cumpleaños"),
     "parabens": ("congratulations", "felicidades"), "boa sorte": ("good luck", "buena suerte"),
     "com licenca": ("excuse me", "con permiso"), "de nada": ("you're welcome", "de nada"),
+    "eu nao sei": ("I don't know", "no sé"), "onde e o banheiro": ("where is the bathroom?", "¿dónde está el baño?"),
+    "quanto e isso": ("how much is this?", "¿cuánto es esto?"), "me ajuda": ("help me", "ayúdame"),
+    "estou com fome": ("I am hungry", "tengo hambre"), "estou cansado": ("I am tired", "estoy cansado"),
+    "boa viagem": ("have a good trip", "buen viaje"), "feliz natal": ("merry Christmas", "feliz Navidad"),
+    "ano novo": ("new year", "año nuevo"), "saude": ("health / bless you", "salud"),
 }
 ORTOGRAFIA = {
     "voce": "você", "nao": "não", "tambem": "também", "entao": "então",
@@ -186,9 +191,9 @@ def ferramenta(texto, trigramas=None, buscar_trecho=None):
         return ("Não tenho cotação ao vivo da moeda. Me passa a taxa que eu converto na hora: "
                 "ex.: \"100 dólares com taxa 5,40\".")
     # --- tradução básica ---
-    m = re.search(r"(como (se )?(fala|diz)|traduz|traduza)\s+\"?([^\"?]+?)\"?\s+(em|para|pra)\s+(ingles|espanhol)", t)
+    m = re.search(r"(como (se )?(fala|diz)|traduz|traduza)\s+['\"]?([^'\"?]+?)['\"]?\s+(em|para|pra)\s+(ingles|espanhol)", t)
     if m:
-        frase = m.group(4).strip()
+        frase = m.group(4).strip(" '\".,")
         if frase in TRADUCOES:
             en, es = TRADUCOES[frase]
             alvo = en if m.group(6) == "ingles" else es

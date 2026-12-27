@@ -3,7 +3,15 @@ services:
     name: luma-api
     runtime: python
     plan: free
-    buildCommand: pip install -r requirements.txt
+    # Baixa o modelo de profundidade (27 MB, Apache-2.0) e confere o SHA-256.
+    # Se o download falhar, o build SEGUE: o vídeo usa a heurística própria.
+    buildCommand: >-
+      pip install -r requirements.txt &&
+      (mkdir -p modelos &&
+       curl -fsSL -o modelos/depth-anything-v2-small-quantized.onnx
+       https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx &&
+       echo "fcf51f1b230362b28690bb9d1809bf0431f29cad20534e3f589bd7285547f20d  modelos/depth-anything-v2-small-quantized.onnx" | sha256sum -c -
+       || (echo "AVISO: modelo de profundidade nao baixou; video usa heuristica" && rm -f modelos/depth-anything-v2-small-quantized.onnx))
     startCommand: python servidor.py
     healthCheckPath: /v1/status
     envVars:
