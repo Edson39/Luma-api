@@ -1,1 +1,4 @@
-# Sem dependencias: a API da Luma usa so a biblioteca padrao do Python.
+# A API da Luma usa a biblioteca padrão do Python, mais estas duas
+# dependências só pro motor de vídeo (quadros + codificação MP4):
+Pillow>=10
+imageio-ffmpeg>=0.5

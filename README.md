@@ -47,6 +47,7 @@ curl -X POST https://luma-api-beiv.onrender.com/v1/chat/completions \
 | POST | `/v1/chat/completions` | chave | formato OpenAI: `{"model":"luma","messages":[...]}` → `choices[0].message.content` (aceita `"stream": true`) |
 | POST | `/v1/completions` | chave | formato OpenAI antigo: `{"model":"luma","prompt":"oi"}` |
 | POST | `/v1/imagens` | chave | `{"prompt":"pôr do sol na praia"}` → imagem em `data[0].b64_json` (jpeg da IA gratuita ou svg procedural) |
+| POST | `/v1/videos` | chave | `{"prompt":"uma moto vermelha no sertão"}` → vídeo MP4 em `data[0].b64_json` (animação da Luma; ver abaixo) |
 | GET | `/v1/uso` | chave | plano, limites e requisições da chave |
 | POST | `/v1/chaves` | qualquer um | cria chave **grátis** `luma_...` (uma vez só; máx. 10/dia por IP) |
 | GET | `/v1/chaves` | dono | lista chaves (prefixo, plano, revogada) |
@@ -79,6 +80,28 @@ pra forçar o desenho dela. Pedir imagem no `/v1/chat` ("desenha um gato")
 também funciona: a resposta traz o campo `imagem`. Texto dentro da imagem da
 IA pode sair borrado/errado (limite conhecido); no cartaz procedural o nome
 sai certinho.
+
+## Criar vídeos 🎬
+```bash
+curl -X POST https://luma-api-beiv.onrender.com/v1/videos \
+  -H "X-API-Key: luma_SUA_CHAVE" -H "Content-Type: application/json" \
+  -d '{"prompt":"cria um vídeo de uma moto vermelha no sertão"}'
+```
+Resposta: `{"fonte": ..., "aviso": ..., "data": [{"b64_json": "...", "formato": "mp4",
+"duracao_seg": 5}]}` — monte com `data:video/mp4;base64,<b64_json>`.
+Opções: `{"duracao": 3..8}`, `{"seed": 42}`, `{"esperar": true}` (espera a vez
+da IA de imagem), `{"desenho": true}` (força o desenho animado dela).
+Pedir vídeo no `/v1/chat` ("cria um vídeo de um barco na praia") também
+funciona: a resposta traz o campo `video`.
+**Fonte honesta:** o vídeo é **animação feita pela própria Luma** — ela gera a
+imagem (IA gratuita de imagem ou desenho procedural dela, com elementos se
+mexendo: sol, nuvens, mar, moto atravessando a tela) e anima com movimento de
+câmera, partículas, legenda e assinatura, exportando MP4 de verdade. Não é
+vídeo de IA tipo Sora/ChatGPT: a IA de vídeo externa (Pollinations) hoje
+**exige chave** (sem chave responde 401). Se o dono criar uma chave gratuita
+em enter.pollinations.ai e colocar na variável `POLLINATIONS_API_KEY` do
+servidor, a Luma passa a tentar gerar o vídeo lá primeiro (modelo wan-fast),
+com crédito à fonte na resposta, e cai pra animação dela se falhar.
 
 ## Entrada flexível (sem erro de formato)
 O chat aceita vários jeitos de mandar a pergunta:

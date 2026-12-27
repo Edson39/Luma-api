@@ -12,11 +12,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, unquote
 from luma_brain import Luma
 from imagens import criar_imagem, eh_pedido_imagem
+from videos import criar_video, eh_pedido_video
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(BASE, "luma_api.db")
 ADMIN = os.environ.get("LUMA_ADMIN_KEY", "")
-API_VERSAO = "1.2.0"
+API_VERSAO = "1.3.0"
 MODELO = "luma"
 MODELO_ALIAS = "luma-1.0"
 MODELOS_ACEITOS = {MODELO, MODELO_ALIAS, "luma-1", "luma-latest"}
@@ -47,6 +48,9 @@ def modelo_info():
                         "criar imagens (POST /v1/imagens): IA gratuita externa "
                         "Pollinations/Sana ligada à Luma, com desenho procedural "
                         "próprio de reserva",
+                        "criar vídeos (POST /v1/videos): animação própria da "
+                        "Luma (imagem animada com câmera e legenda, MP4); com "
+                        "chave Pollinations no servidor, vídeo de IA externa",
                         "formato compatível com OpenAI (/v1/chat/completions)"],
         "limites": ["não sabe notícias de hoje", "não navega na internet",
                     "admite quando não sabe", "respostas curtas, sem texto longo"],
@@ -215,6 +219,8 @@ ROTAS = {
     "/v1/chat": {"POST"}, "/v1/chat/completions": {"POST"},
     "/v1/imagens": {"POST"}, "/v1/images": {"POST"},
     "/v1/images/generations": {"POST"},
+    "/v1/videos": {"POST"}, "/v1/video": {"POST"},
+    "/v1/videos/generations": {"POST"},
     "/v1/completions": {"POST"},
     "/v1/chaves": {"GET", "POST"},
 }
@@ -397,7 +403,7 @@ class H(BaseHTTPRequestHandler):
                                  {"Allow": ", ".join(sorted(ROTAS[rota]))}, inicio)
             return self.erro(404, "rota_desconhecida", f"A rota {rota} não existe.",
                              "Rotas: GET /v1/status, GET /v1/models, POST /v1/chat, "
-                             "POST /v1/chat/completions, POST /v1/imagens, POST /v1/chaves.", inicio=inicio)
+                             "POST /v1/chat/completions, POST /v1/imagens, POST /v1/videos, POST /v1/chaves.", inicio=inicio)
         except Exception:
             traceback.print_exc()
             return self.erro(500, "erro_interno", "Erro interno do servidor.",
@@ -410,6 +416,8 @@ class H(BaseHTTPRequestHandler):
                 return self._chat(rota, inicio)
             if rota in ("/v1/imagens", "/v1/images", "/v1/images/generations"):
                 return self._imagens(rota, inicio)
+            if rota in ("/v1/videos", "/v1/video", "/v1/videos/generations"):
+                return self._videos(rota, inicio)
             if rota == "/v1/chaves":
                 return self._criar_chave(inicio)
             if rota in ROTAS:
@@ -419,7 +427,7 @@ class H(BaseHTTPRequestHandler):
                                  {"Allow": ", ".join(sorted(ROTAS[rota]))}, inicio)
             return self.erro(404, "rota_desconhecida", f"A rota {rota} não existe.",
                              "Rotas: GET /v1/status, GET /v1/models, POST /v1/chat, "
-                             "POST /v1/chat/completions, POST /v1/imagens, POST /v1/chaves.", inicio=inicio)
+                             "POST /v1/chat/completions, POST /v1/imagens, POST /v1/videos, POST /v1/chaves.", inicio=inicio)
         except Exception:
             traceback.print_exc()
             return self.erro(500, "erro_interno", "Erro interno do servidor.",
@@ -519,7 +527,16 @@ class H(BaseHTTPRequestHandler):
                              '{"model": "luma", "messages": [{"role": "user", "content": "oi"}]}.',
                              headers, inicio)
         r = responder_com_contexto(msg, turnos)
-        if eh_pedido_imagem(msg):
+        if eh_pedido_video(msg):
+            vid = criar_video(msg, esperar=bool(dados.get("esperar")))
+            r["video"] = vid
+            r["resposta"] = ("Pronto, criei seu vídeo! " +
+                             ("Ele veio da IA de vídeo externa ligada em mim."
+                              if "externo" in vid["fonte"] else
+                              "Animei eu mesma: gerei a imagem e botei movimento "
+                              "de câmera e legenda."))
+            r["intencao"] = "criar_video"; r["fonte"] = vid["fonte"]
+        elif eh_pedido_imagem(msg):
             img = criar_imagem(msg, esperar=bool(dados.get("esperar")))
             r["imagem"] = img
             r["resposta"] = ("Pronto, criei sua imagem! " +
@@ -596,6 +613,48 @@ class H(BaseHTTPRequestHandler):
                            "largura": img["largura"], "altura": img["altura"]}]}
         if img["formato"] == "svg":
             corpo["data"][0]["svg"] = img["svg"]
+        return self.enviar(200, corpo, headers, inicio)
+
+    def _videos(self, rota, inicio):
+        dados, falha = self.corpo_json()
+        chave, headers = self.exigir_chave(rota, inicio)
+        if not chave:
+            return
+        if falha:
+            registrar(chave["id"], rota, falha[0])
+            return self.erro(falha[0], falha[1], falha[2], falha[3], headers, inicio)
+        modelo_pedido = str(dados.get("model") or dados.get("modelo") or MODELO)
+        if modelo_pedido not in MODELOS_ACEITOS:
+            registrar(chave["id"], rota, 400)
+            return self.erro(400, "modelo_desconhecido",
+                             f"Modelo '{modelo_pedido}' não existe nesta API.",
+                             f'Use "model": "{MODELO}". Veja GET /v1/models.',
+                             headers, inicio)
+        prompt = ""
+        for campo in ("prompt", "mensagem", "message", "descricao", "texto"):
+            v = dados.get(campo)
+            if isinstance(v, str) and v.strip():
+                prompt = v.strip()[:500]; break
+        if not prompt:
+            registrar(chave["id"], rota, 400)
+            return self.erro(400, "prompt_vazio", "Nenhum prompt de vídeo foi enviado.",
+                             'Envie {"prompt": "uma moto vermelha no sertão"}.',
+                             headers, inicio)
+        seed = dados.get("seed", dados.get("semente"))
+        seed = seed if isinstance(seed, int) else None
+        duracao = dados.get("duracao", dados.get("duration", 5))
+        duracao = duracao if isinstance(duracao, (int, float)) else 5
+        vid = criar_video(prompt, seed=seed, duracao=int(duracao),
+                          esperar=bool(dados.get("esperar")),
+                          forcar_desenho=bool(dados.get("desenho")))
+        registrar(chave["id"], rota, 200)
+        corpo = {"created": int(time.time()), "modelo": MODELO,
+                 "prompt": vid["prompt"], "prompt_en": vid.get("prompt_en"),
+                 "semente": vid.get("semente"), "fonte": vid["fonte"],
+                 "fonte_imagem": vid.get("fonte_imagem"), "aviso": vid["aviso"],
+                 "data": [{"b64_json": vid["base64"], "formato": vid["formato"],
+                           "largura": vid["largura"], "altura": vid["altura"],
+                           "duracao_seg": vid["duracao_seg"]}]}
         return self.enviar(200, corpo, headers, inicio)
 
     def _stream_openai(self, rota, texto, headers, inicio):
