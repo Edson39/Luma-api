@@ -9,10 +9,23 @@ def norm(s):
 
 class Luma:
     def __init__(self, path=None):
-        path = path or os.environ.get("LUMA_CEREBRO") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "cerebro.json")
-        if not os.path.exists(path): path = os.path.expanduser("~/workspace/nossa-ia/cerebro.json")
-        with open(path, encoding="utf-8") as f:
-            d = json.load(f)
+        base = os.path.dirname(os.path.abspath(__file__))
+        path = path or os.environ.get("LUMA_CEREBRO") or os.path.join(base, "cerebro.json")
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+        else:
+            # cerebro.json dividido em partes (limite de upload do GitHub)
+            partes, i = [], 1
+            while os.path.exists(os.path.join(base, f"cerebro.json.part{i}")):
+                with open(os.path.join(base, f"cerebro.json.part{i}"), encoding="utf-8") as f:
+                    partes.append(f.read())
+                i += 1
+            if partes:
+                d = json.loads("".join(partes))
+            else:
+                with open(os.path.expanduser("~/workspace/nossa-ia/cerebro.json"), encoding="utf-8") as f:
+                    d = json.load(f)
         self.stats, self.respostas, self.trechos = d["stats"], d["respostas"], d["trechos"]
         r = d["rede"]; self.vocab = {w: i for i, w in enumerate(r["vocab"])}
         self.classes, self.W1, self.b1, self.W2, self.b2 = r["classes"], r["W1"], r["b1"], r["W2"], r["b2"]
