@@ -23,7 +23,7 @@ import urllib.parse, urllib.request
 
 from imagens import (criar_imagem, interpretar, traduzir_prompt, _sem_acento, CEUS)
 
-W, H, FPS = 960, 720, 24
+W, H, FPS = 768, 576, 20  # leve pro Render grátis (512 MB)
 FONTE_IA_VIDEO = "Pollinations.ai (modelo de vídeo externo ligado à Luma)"
 FONTE_ANIMACAO = "animação da própria Luma (imagem animada por ela)"
 
@@ -357,7 +357,7 @@ def _codificar_mp4(quadros):
         cmd = [exe, "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
                "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
                "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p",
-               "-crf", "21", "-preset", "medium", "-movflags", "+faststart", saida]
+               "-crf", "23", "-preset", "veryfast", "-threads", "1", "-movflags", "+faststart", saida]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
@@ -417,26 +417,30 @@ def criar_video(prompt, seed=None, duracao=5, esperar=False, forcar_desenho=Fals
                 "fonte": FONTE_ANIMACAO,
                 "aviso": "Animação feita pela própria Luma (SVG animado)."}
     total = FPS * duracao
-    quadros = []
-    for i in range(total):
-        progresso = i / max(total - 1, 1)
-        t = i / FPS
-        rng = random.Random(semente)  # mesma cena em todo quadro
-        if base is not None:
-            q = _quadro_foto(base, rng, t, progresso)
-        else:
-            q = _quadro_desenho(plano, rng, t, progresso)
-        # fade de entrada/saída
+
+    def gerar_quadros():
+        # Gerador: um quadro por vez direto pro ffmpeg (não guarda todos na
+        # memória — no Render grátis isso derrubava o servidor).
         from PIL import ImageEnhance
-        fade = min(1.0, i / 10, (total - 1 - i) / 10)
-        if fade < 1.0:
-            q = ImageEnhance.Brightness(q).enhance(max(fade, 0.0))
-        _legenda(q, prompt, progresso)
-        quadros.append(q)
-    mp4 = _codificar_mp4(quadros)
+        for i in range(total):
+            progresso = i / max(total - 1, 1)
+            t = i / FPS
+            rng = random.Random(semente)  # mesma cena em todo quadro
+            if base is not None:
+                q = _quadro_foto(base, rng, t, progresso)
+            else:
+                q = _quadro_desenho(plano, rng, t, progresso)
+            fade = min(1.0, i / 8, (total - 1 - i) / 8)
+            if fade < 1.0:
+                q = ImageEnhance.Brightness(q).enhance(max(fade, 0.0))
+            _legenda(q, prompt, progresso)
+            yield q
+
+    mp4 = _codificar_mp4(gerar_quadros())
     if mp4:
         dados, formato = mp4, "mp4"
-    else:  # sem ffmpeg: GIF animado de verdade
+    else:  # sem ffmpeg: GIF animado de verdade (quadros reduzidos)
+        quadros = [q.resize((W // 2, H // 2)) for q in gerar_quadros()]
         buf = io.BytesIO()
         quadros[0].save(buf, "GIF", save_all=True, append_images=quadros[1:],
                         duration=int(1000 / FPS), loop=0)
