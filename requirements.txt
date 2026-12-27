@@ -2,3 +2,4 @@
 # dependências só pro motor de vídeo (quadros + codificação MP4):
 Pillow>=10
 imageio-ffmpeg>=0.5
+numpy>=1.26

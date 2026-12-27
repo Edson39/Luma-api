@@ -23,7 +23,7 @@ import urllib.parse, urllib.request
 
 from imagens import (criar_imagem, interpretar, traduzir_prompt, _sem_acento, CEUS)
 
-W, H, FPS = 768, 576, 20  # leve pro Render grátis (512 MB)
+W, H, FPS = 768, 576, 24  # leve pro Render grátis (512 MB), 24fps = cinema
 FONTE_IA_VIDEO = "Pollinations.ai (modelo de vídeo externo ligado à Luma)"
 FONTE_ANIMACAO = "animação da própria Luma (imagem animada por ela)"
 
@@ -123,7 +123,11 @@ def _legenda(img, prompt, progresso):
     camada = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(camada)
     d.rectangle([0, H - 92, W, H], fill=(8, 10, 24, alfa))
-    f = _fonte(34)
+    tamanho = 34
+    f = _fonte(tamanho)
+    while d.textlength(texto, font=f) > W - 220 and tamanho > 20:
+        tamanho -= 2
+        f = _fonte(tamanho)
     while d.textlength(texto, font=f) > W - 220 and len(texto) > 10:
         texto = texto[:-2]
     d.text((36, H - 66), texto, font=f, fill=(255, 255, 255, 255))
@@ -329,18 +333,88 @@ def _quadro_desenho(plano, rng, t, progresso):
     return img
 
 
-def _quadro_foto(base, rng, t, progresso):
-    """Ken Burns: zoom + pan suave sobre a imagem da IA, com luz e legenda."""
+def _preparar_parallax(base):
+    """Mapa de profundidade estimado (sem GPU/ML): baixo da foto = perto,
+    detalhe nítido = perto, cor saturada = perto. Inspirado no efeito do
+    DepthFlow (parallax 3D), mas leve pra CPU/Render grátis. None sem numpy."""
+    try:
+        import numpy as np
+        from PIL import Image, ImageFilter
+    except Exception:
+        return None
+    mw, mh = int(W * 1.14), int(H * 1.14)
+    grande = base.resize((mw, mh), Image.LANCZOS)
+    arr = np.asarray(grande).astype(np.float32)
+    cinza = arr.mean(2)
+    borrado = np.asarray(grande.convert("L").filter(
+        ImageFilter.GaussianBlur(6))).astype(np.float32)
+    detalhe = np.clip(np.abs(cinza - borrado) / 28.0, 0, 1)
+    yy = np.linspace(0, 1, mh)[:, None] * np.ones((1, mw), np.float32)
+    vertical = np.clip((yy - 0.30) / 0.70, 0, 1) ** 1.4
+    saturacao = (arr.max(2) - arr.min(2)) / 255.0
+    profundidade = 0.60 * vertical + 0.27 * detalhe + 0.13 * saturacao
+    img = Image.fromarray((np.clip(profundidade, 0, 1) * 255).astype(np.uint8))
+    profundidade = np.asarray(img.filter(ImageFilter.GaussianBlur(9))).astype(np.float32) / 255.0
+    profundidade = (profundidade - profundidade.min()) / (
+        profundidade.max() - profundidade.min() + 1e-6)
+    ox, oy = (mw - W) // 2, (mh - H) // 2
+    xs, ys = np.meshgrid(np.arange(W, dtype=np.float32),
+                         np.arange(H, dtype=np.float32))
+    return {"arr": arr, "prof": profundidade[oy:oy + H, ox:ox + W],
+            "xs": xs, "ys": ys, "ox": ox, "oy": oy, "mw": mw, "mh": mh}
+
+
+def _quadro_foto(base, rng, t, progresso, parallax=None):
+    """Parallax 3D: câmera orbita devagar e cada profundidade anda num
+    ritmo (perto anda mais) — dá sensação de 3D. Sem numpy, Ken Burns."""
     from PIL import Image, ImageDraw
-    zoom = 1.02 + progresso * 0.16
-    lw, lh = int(W * zoom), int(H * zoom)
-    grande = base.resize((lw, lh), Image.LANCZOS)
-    max_x, max_y = lw - W, lh - H
-    x = int(max_x * (0.18 + 0.64 * progresso))
-    y = int(max_y * (0.65 - 0.4 * progresso))
-    img = grande.crop((x, y, x + W, y + H))
+    if parallax is not None:
+        import numpy as np
+        p = parallax
+        suave = progresso * progresso * (3 - 2 * progresso)  # ease in-out
+        camx = math.sin(suave * math.pi * 2) * 30
+        camy = math.cos(suave * math.pi * 2) * 11 - suave * 9
+        zoom = 1.0 + suave * 0.11
+        prof = p["prof"] - 0.35
+        sx = p["ox"] + (p["xs"] - W / 2) / zoom + W / 2 - camx * prof * 1.7
+        sy = p["oy"] + (p["ys"] - H / 2) / zoom + H / 2 - camy * prof * 1.25
+        sx = np.clip(sx, 0, p["mw"] - 1.001)
+        sy = np.clip(sy, 0, p["mh"] - 1.001)
+        x0, y0 = sx.astype(np.int32), sy.astype(np.int32)
+        fx, fy = (sx - x0)[..., None], (sy - y0)[..., None]
+        arr = p["arr"]
+        saida = (arr[y0, x0] * (1 - fx) * (1 - fy) + arr[y0, x0 + 1] * fx * (1 - fy)
+                 + arr[y0 + 1, x0] * (1 - fx) * fy + arr[y0 + 1, x0 + 1] * fx * fy)
+        # cor de cinema: contraste e saturação leves
+        media = saida.mean(2, keepdims=True)
+        saida = media + (saida - media) * 1.10
+        saida = (saida - 128) * 1.05 + 128
+        img = Image.fromarray(np.clip(saida, 0, 255).astype(np.uint8))
+    else:
+        zoom = 1.02 + progresso * 0.16
+        lw, lh = int(W * zoom), int(H * zoom)
+        grande = base.resize((lw, lh), Image.LANCZOS)
+        max_x, max_y = lw - W, lh - H
+        x = int(max_x * (0.18 + 0.64 * progresso))
+        y = int(max_y * (0.65 - 0.4 * progresso))
+        img = grande.crop((x, y, x + W, y + H))
     d = ImageDraw.Draw(img, "RGBA")
-    _particulas(d, rng, t, n=18)
+    # poeira/luz em profundidade: partículas grandes e rápidas na frente,
+    # pequenas e lentas atrás
+    for i in range(34):
+        perto = (i % 3 == 0)
+        vel = 46 if perto else 16
+        x = (rng.random() * W + t * vel + i * 37) % W
+        y = (rng.random() * H + math.sin(t * 1.8 + i) * 16) % H
+        r = 3.4 if perto else 1.6
+        alfa = 120 if perto else 80
+        d.ellipse([x - r, y - r, x + r, y + r], fill=(255, 238, 190, alfa))
+    # varredura de luz suave atravessando a cena
+    lx = -W * 0.4 + progresso * W * 1.8
+    for i in range(26):
+        alfa = int(34 * (1 - abs(i - 13) / 13))
+        d.line([(lx + i * 7, 0), (lx + i * 7 - H * 0.35, H)],
+               fill=(255, 244, 205, alfa), width=7)
     # vinheta suave
     for i in range(46):
         alfa = int(90 * (1 - i / 46))
@@ -417,6 +491,7 @@ def criar_video(prompt, seed=None, duracao=5, esperar=False, forcar_desenho=Fals
                 "fonte": FONTE_ANIMACAO,
                 "aviso": "Animação feita pela própria Luma (SVG animado)."}
     total = FPS * duracao
+    parallax = _preparar_parallax(base) if base is not None else None
 
     def gerar_quadros():
         # Gerador: um quadro por vez direto pro ffmpeg (não guarda todos na
@@ -427,7 +502,7 @@ def criar_video(prompt, seed=None, duracao=5, esperar=False, forcar_desenho=Fals
             t = i / FPS
             rng = random.Random(semente)  # mesma cena em todo quadro
             if base is not None:
-                q = _quadro_foto(base, rng, t, progresso)
+                q = _quadro_foto(base, rng, t, progresso, parallax)
             else:
                 q = _quadro_desenho(plano, rng, t, progresso)
             fade = min(1.0, i / 8, (total - 1 - i) / 8)
@@ -446,7 +521,8 @@ def criar_video(prompt, seed=None, duracao=5, esperar=False, forcar_desenho=Fals
                         duration=int(1000 / FPS), loop=0)
         dados, formato = buf.getvalue(), "gif"
     aviso = ("Vídeo animado pela própria Luma: ela gerou a imagem e animou com "
-             "movimento de câmera e legenda. Não é vídeo de IA tipo Sora/ChatGPT — "
+             "parallax 3D (câmera orbitando, perto anda mais que longe) e legenda. "
+             "Não é vídeo de IA tipo Sora/ChatGPT — "
              "a IA de vídeo externa hoje exige chave; com uma chave gratuita do "
              "Pollinations no servidor, ela passa a gerar vídeo de IA de verdade.")
     return {

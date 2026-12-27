@@ -95,8 +95,11 @@ Pedir vídeo no `/v1/chat` ("cria um vídeo de um barco na praia") também
 funciona: a resposta traz o campo `video`.
 **Fonte honesta:** o vídeo é **animação feita pela própria Luma** — ela gera a
 imagem (IA gratuita de imagem ou desenho procedural dela, com elementos se
-mexendo: sol, nuvens, mar, moto atravessando a tela) e anima com movimento de
-câmera, partículas, legenda e assinatura, exportando MP4 de verdade. Não é
+mexendo: sol, nuvens, mar, moto atravessando a tela) e anima com **parallax
+3D** (câmera orbitando devagar; o que está perto anda mais que o longe, dando
+sensação de profundidade — técnica inspirada no DepthFlow, leve pra CPU),
+poeira em profundidade, varredura de luz, cor de cinema, legenda e
+assinatura, exportando MP4 a 24fps. Não é
 vídeo de IA tipo Sora/ChatGPT: a IA de vídeo externa (Pollinations) hoje
 **exige chave** (sem chave responde 401). Se o dono criar uma chave gratuita
 em enter.pollinations.ai e colocar na variável `POLLINATIONS_API_KEY` do
