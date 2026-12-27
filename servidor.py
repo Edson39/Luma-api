@@ -17,7 +17,7 @@ from videos import criar_video, eh_pedido_video
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(BASE, "luma_api.db")
 ADMIN = os.environ.get("LUMA_ADMIN_KEY", "")
-API_VERSAO = "1.3.1"
+API_VERSAO = "1.3.2"
 MODELO = "luma"
 MODELO_ALIAS = "luma-1.0"
 MODELOS_ACEITOS = {MODELO, MODELO_ALIAS, "luma-1", "luma-latest"}

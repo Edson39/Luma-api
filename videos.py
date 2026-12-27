@@ -376,19 +376,24 @@ def _quadro_foto(base, rng, t, progresso, parallax=None):
         camy = math.cos(suave * math.pi * 2) * 11 - suave * 9
         zoom = 1.0 + suave * 0.11
         prof = p["prof"] - 0.35
-        sx = p["ox"] + (p["xs"] - W / 2) / zoom + W / 2 - camx * prof * 1.7
-        sy = p["oy"] + (p["ys"] - H / 2) / zoom + H / 2 - camy * prof * 1.25
-        sx = np.clip(sx, 0, p["mw"] - 1.001)
-        sy = np.clip(sy, 0, p["mh"] - 1.001)
-        x0, y0 = sx.astype(np.int32), sy.astype(np.int32)
-        fx, fy = (sx - x0)[..., None], (sy - y0)[..., None]
+        # em faixas de linhas: poucos temporários (Render grátis tem 512 MB
+        # e o cérebro já ocupa boa parte — quadro inteiro estourava a memória)
         arr = p["arr"]
-        saida = (arr[y0, x0] * (1 - fx) * (1 - fy) + arr[y0, x0 + 1] * fx * (1 - fy)
-                 + arr[y0 + 1, x0] * (1 - fx) * fy + arr[y0 + 1, x0 + 1] * fx * fy)
-        # cor de cinema: contraste e saturação leves
-        media = saida.mean(2, keepdims=True)
-        saida = media + (saida - media) * 1.10
-        saida = (saida - 128) * 1.05 + 128
+        saida = np.empty((H, W, 3), np.float32)
+        for y_ini in range(0, H, 72):
+            y_fim = min(y_ini + 72, H)
+            prof_f = prof[y_ini:y_fim]
+            sx = p["ox"] + (p["xs"][y_ini:y_fim] - W / 2) / zoom + W / 2 - camx * prof_f * 1.7
+            sy = p["oy"] + (p["ys"][y_ini:y_fim] - H / 2) / zoom + H / 2 - camy * prof_f * 1.25
+            np.clip(sx, 0, p["mw"] - 1.001, out=sx)
+            np.clip(sy, 0, p["mh"] - 1.001, out=sy)
+            x0, y0 = sx.astype(np.int32), sy.astype(np.int32)
+            fx, fy = (sx - x0)[..., None], (sy - y0)[..., None]
+            faixa = (arr[y0, x0] * (1 - fx) * (1 - fy) + arr[y0, x0 + 1] * fx * (1 - fy)
+                     + arr[y0 + 1, x0] * (1 - fx) * fy + arr[y0 + 1, x0 + 1] * fx * fy)
+            media = faixa.mean(2, keepdims=True)
+            faixa = (media + (faixa - media) * 1.10 - 128) * 1.05 + 128
+            saida[y_ini:y_fim] = faixa
         img = Image.fromarray(np.clip(saida, 0, 255).astype(np.uint8))
     else:
         zoom = 1.02 + progresso * 0.16
