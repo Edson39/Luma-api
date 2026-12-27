@@ -232,6 +232,7 @@ class H(BaseHTTPRequestHandler):
         return rota or "/"
 
     def enviar(self, codigo, obj, extras=None, inicio=None):
+        self.close_connection = True
         corpo = b"" if codigo == 204 else json.dumps(obj, ensure_ascii=False).encode()
         try:
             self.send_response(codigo)
@@ -247,6 +248,7 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Max-Age", "86400")
             self.send_header("Vary", "Origin")
             self.send_header("X-API-Version", API_VERSAO)
+            self.send_header("Connection", "close")
             for k, v in (extras or {}).items():
                 self.send_header(k, str(v))
             self.send_header("Content-Length", str(len(corpo)))
@@ -487,10 +489,10 @@ class H(BaseHTTPRequestHandler):
         return self.enviar(201, criar_chave(nome, "gratis"), inicio=inicio)
 
     def _chat(self, rota, inicio):
+        dados, falha = self.corpo_json()  # lê o corpo antes de qualquer erro
         chave, headers = self.exigir_chave(rota, inicio)
         if not chave:
             return
-        dados, falha = self.corpo_json()
         if falha:
             registrar(chave["id"], rota, falha[0])
             return self.erro(falha[0], falha[1], falha[2], falha[3], headers, inicio)
