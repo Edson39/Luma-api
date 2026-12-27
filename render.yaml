@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: luma-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python servidor.py
+    healthCheckPath: /v1/status
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: LUMA_ADMIN_KEY
+        generateValue: true
