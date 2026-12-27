@@ -55,14 +55,19 @@ def registrar(chave_id, endpoint, status):
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def enviar(self, codigo, obj):
-        corpo = json.dumps(obj, ensure_ascii=False).encode()
+        corpo = b"" if codigo == 204 else json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(codigo)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        # CORS liberado pra qualquer site chamar a API do navegador (HTML/JS).
+        # Vai em TODAS as respostas, inclusive erros 400/401/403/404/429,
+        # senão o navegador bloqueia e o JS nem consegue ler o erro.
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key, Authorization")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key, Authorization, X-Admin-Key")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Max-Age", "86400")
+        self.send_header("Vary", "Origin")
         self.send_header("Content-Length", str(len(corpo))); self.end_headers()
-        self.wfile.write(corpo)
+        if corpo: self.wfile.write(corpo)
     def corpo_json(self):
         try: return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         except Exception: return {}
@@ -97,8 +102,36 @@ class H(BaseHTTPRequestHandler):
                 registrar(chave["id"], "/v1/chat", 429)
                 return self.enviar(429, {"erro": erro})
             dados = self.corpo_json(); msg = str(dados.get("mensagem", "")).strip()
+            # Histórico opcional da conversa:
+            # {"mensagem": "...", "historico": [{"role": "user", "content": "..."},
+            #                                   {"role": "assistant", "content": "..."}]}
+            # Aceita também "messages" (estilo OpenAI) e "papel"/"conteudo".
+            hist = dados.get("historico") or dados.get("messages") or []
+            turnos = []
+            if isinstance(hist, list):
+                for item in hist[-20:]:
+                    if not isinstance(item, dict): continue
+                    papel = str(item.get("role") or item.get("papel") or "").lower()
+                    texto = str(item.get("content") or item.get("conteudo") or "").strip()[:1000]
+                    if papel in ("user", "usuario", "assistant", "assistente") and texto:
+                        turnos.append((papel, texto))
+            if not msg and turnos:
+                ultimas = [t for p, t in turnos if p in ("user", "usuario")]
+                if ultimas: msg = ultimas[-1]
             if not msg: return self.enviar(400, {"erro": 'Envie {"mensagem": "sua pergunta"}'})
-            r = luma.responder(msg[:2000]); registrar(chave["id"], "/v1/chat", 200)
+            # Pergunta curta que depende do contexto ("e ele?", "por quê?",
+            # "continua") é respondida junto da última pergunta do usuário.
+            palavras = msg.lower().replace("?", " ").split()
+            referencias = {"ele", "ela", "isso", "aquilo", "disso", "dele", "dela",
+                           "esse", "essa", "continua", "porque", "porquê"}
+            contexto_usado = False
+            pergunta = msg
+            anteriores = [t for p, t in turnos if p in ("user", "usuario") and t != msg]
+            if anteriores and (len(palavras) <= 4 or referencias.intersection(palavras)):
+                pergunta = anteriores[-1] + " " + msg
+                contexto_usado = True
+            r = luma.responder(pergunta[:2000]); registrar(chave["id"], "/v1/chat", 200)
+            r["contexto_usado"] = contexto_usado
             return self.enviar(200, r)
         if self.path == "/v1/chaves":
             if not ADMIN or self.headers.get("X-Admin-Key") != ADMIN:

@@ -36,6 +36,61 @@ curl -X POST https://SEU-DOMINIO/v1/chat \
   -d '{"mensagem":"quem é a Capitu?"}'
 ```
 
+## CORS (chamar de um HTML no navegador)
+Liberado pra qualquer origem: toda resposta (inclusive erros 401/429) traz
+`Access-Control-Allow-Origin: *`, `Access-Control-Allow-Headers: Content-Type,
+X-API-Key, Authorization` e `Access-Control-Allow-Methods: GET, POST, DELETE,
+OPTIONS`. O preflight `OPTIONS` responde 204. Ou seja: um HTML em qualquer
+site consegue chamar a API com `fetch` direto do navegador.
+
+## Histórico da conversa
+O `POST /v1/chat` aceita um campo opcional `historico` com os turnos
+anteriores (máx. 20 itens usados; aceita também `messages`, e
+`papel`/`conteudo` no lugar de `role`/`content`):
+
+```json
+{
+  "mensagem": "e ele?",
+  "historico": [
+    {"role": "user", "content": "quem é a Capitu?"},
+    {"role": "assistant", "content": "Capitu é a personagem de Dom Casmurro..."}
+  ]
+}
+```
+
+Uso do contexto (simples e honesto): se a pergunta nova é curta ou tem
+referência ("e ele?", "por quê?", "continua"), a Luma responde levando em
+conta a última pergunta do usuário no histórico. A resposta traz
+`"contexto_usado": true/false` dizendo se o histórico entrou na resposta.
+Ela não é um modelo de linguagem grande: o histórico ajuda na referência,
+não vira memória de conversa longa.
+
+## Exemplo completo: HTML + JS com histórico
+```html
+<script>
+const historico = [];
+async function perguntar(texto) {
+  const r = await fetch("https://luma-api-beiv.onrender.com/v1/chat", {
+    method: "POST",
+    headers: {"Content-Type": "application/json", "X-API-Key": "luma_SUA_CHAVE"},
+    body: JSON.stringify({mensagem: texto, historico})
+  });
+  const d = await r.json();
+  historico.push({role: "user", content: texto});
+  historico.push({role: "assistant", content: d.resposta});
+  return d.resposta;
+}
+</script>
+```
+
+## ⚠️ Chave em HTML público fica visível
+Se a chave `luma_...` estiver escrita num HTML/JS que outras pessoas abrem,
+**qualquer um consegue ver e copiar a chave** (basta abrir o código-fonte da
+página) e gastar a cota dela. Pra uso próprio/teste, tudo bem. Pra publicar
+pra outras pessoas, o certo é um **backend/proxy seu** guardando a chave no
+servidor: o HTML chama o seu backend, e o backend chama esta API com a
+chave escondida. Nunca coloque a `LUMA_ADMIN_KEY` em HTML — ela é só do dono.
+
 ## Publicar pra valer (pra qualquer pessoa na internet)
 Este servidor roda no computador do Jarvis só pra teste — ele não fica no ar
 pra estranhos. Pra valer, hospede os arquivos `servidor.py` + `luma_brain.py`
