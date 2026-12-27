@@ -13,7 +13,7 @@ Python, JavaScript, Java, C, C++, C#, PHP, Go, Rust, Kotlin, Swift,
 HTML/CSS e SQL). Também faz contas, porcentagem, juros simples, conversão
 de unidades, data/hora, gera senha, sorteia número, traduz frases comuns
 pt→en/es, corrige ortografia comum, resume trechos e inventa
-história/poema. Ela admite quando não sabe, não sabe notícias de hoje,
+história/poema e **cria imagens** (ver abaixo). Ela admite quando não sabe, não sabe notícias de hoje,
 não tem cotação ao vivo e não cria linguagem de programação.
 
 ## Começo rápido (3 passos)
@@ -46,6 +46,7 @@ curl -X POST https://luma-api-beiv.onrender.com/v1/chat/completions \
 | POST | `/v1/chat` | chave | `{"mensagem":"oi"}` → `{"resposta":..., "intencao":..., "confianca":..., "fonte":...}` |
 | POST | `/v1/chat/completions` | chave | formato OpenAI: `{"model":"luma","messages":[...]}` → `choices[0].message.content` (aceita `"stream": true`) |
 | POST | `/v1/completions` | chave | formato OpenAI antigo: `{"model":"luma","prompt":"oi"}` |
+| POST | `/v1/imagens` | chave | `{"prompt":"pôr do sol na praia"}` → imagem em `data[0].b64_json` (jpeg da IA gratuita ou svg procedural) |
 | GET | `/v1/uso` | chave | plano, limites e requisições da chave |
 | POST | `/v1/chaves` | qualquer um | cria chave **grátis** `luma_...` (uma vez só; máx. 10/dia por IP) |
 | GET | `/v1/chaves` | dono | lista chaves (prefixo, plano, revogada) |
@@ -55,6 +56,29 @@ Autenticação: header `X-API-Key: luma_...` **ou** `Authorization: Bearer luma_
 No banco fica só o **hash SHA-256** da chave, nunca a chave em claro.
 ⚠️ Chave criada no painel/Space da Luma API **não** vale neste servidor
 (bancos separados) — gere a chave aqui, neste endereço.
+
+## Criar imagens 🎨
+```bash
+curl -X POST https://luma-api-beiv.onrender.com/v1/imagens \
+  -H "X-API-Key: luma_SUA_CHAVE" -H "Content-Type: application/json" \
+  -d '{"prompt":"desenha uma moto vermelha no sertão"}'
+```
+Resposta: `{"fonte": ..., "prompt_en": ..., "data": [{"b64_json": "...", "formato": "jpeg"}]}`
+— monte a imagem com `data:image/jpeg;base64,<b64_json>` (ou `image/svg+xml` se
+`formato` for `svg`; nesse caso o campo `svg` traz o vetor pronto).
+O pedido em português é traduzido automaticamente pra prompt em inglês.
+**Fonte honesta:** a imagem bonita vem de um modelo de IA **externo e gratuito**
+(Pollinations.ai, modelo Sana) ligado à Luma — não é modelo próprio dela nem o
+DALL-E do ChatGPT, e traz a marca do serviço no canto. O plano grátis permite
+**1 imagem a cada 45 segundos**; se estiver no limite ou fora do ar, a Luma
+responde com o **desenho procedural dela mesma** (SVG em camadas: praia, sertão,
+cidade, moto, carro, casa, gato, pizza, cartaz com texto legível etc.).
+Opções: `{"seed": 42}` pra repetir a mesma imagem, `{"esperar": true}` pra
+esperar a vez da IA gratuita em vez de cair no desenho, `{"procedural": true}`
+pra forçar o desenho dela. Pedir imagem no `/v1/chat` ("desenha um gato")
+também funciona: a resposta traz o campo `imagem`. Texto dentro da imagem da
+IA pode sair borrado/errado (limite conhecido); no cartaz procedural o nome
+sai certinho.
 
 ## Entrada flexível (sem erro de formato)
 O chat aceita vários jeitos de mandar a pergunta:

@@ -125,6 +125,18 @@ if chave:
     with urllib.request.urlopen(r, timeout=90) as resp:
         corpo = resp.read().decode()
     checa("OpenAI stream SSE", "[DONE]" in corpo and "chat.completion.chunk" in corpo)
+    # imagens: chave própria (a principal já gastou o limite/minuto)
+    _, _, dk = req("POST", "/v1/chaves", {"nome": "teste-imagens"})
+    AK = {"X-API-Key": dk["chave"]}
+    s, h, d = req("POST", "/v1/imagens",
+                  {"prompt": "desenha uma moto vermelha no sertão",
+                   "procedural": True, "seed": 5}, AK)
+    checa("imagem procedural svg", s == 200 and d["data"][0]["formato"] == "svg"
+          and "<svg" in d["data"][0]["svg"] and "procedural" in d["fonte"])
+    s, h, d = req("POST", "/v1/imagens", {}, AK)
+    checa("imagem prompt vazio 400", s == 400 and d["erro"]["codigo"] == "prompt_vazio")
+    s, h, d = req("POST", "/v1/imagens", {"prompt": "praia"})
+    checa("imagem sem chave 401", s == 401)
     # limite por minuto (10/min no grátis): estoura de propósito
     codigos = [req("POST", "/v1/chat", {"mensagem": "oi"}, A)[0] for _ in range(12)]
     checa("limite 429", 429 in codigos, str(codigos))

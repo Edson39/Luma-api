@@ -11,11 +11,12 @@ import hashlib, json, os, secrets, sqlite3, sys, time, traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, unquote
 from luma_brain import Luma
+from imagens import criar_imagem, eh_pedido_imagem
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(BASE, "luma_api.db")
 ADMIN = os.environ.get("LUMA_ADMIN_KEY", "")
-API_VERSAO = "1.1.0"
+API_VERSAO = "1.2.0"
 MODELO = "luma"
 MODELO_ALIAS = "luma-1.0"
 MODELOS_ACEITOS = {MODELO, MODELO_ALIAS, "luma-1", "luma-latest"}
@@ -43,6 +44,9 @@ def modelo_info():
                       "Não é OpenAI, Gemini nem outro modelo de terceiros."),
         "capacidades": ["chat em português", "histórico de conversa",
                         "respostas sobre os livros lidos", "contas simples",
+                        "criar imagens (POST /v1/imagens): IA gratuita externa "
+                        "Pollinations/Sana ligada à Luma, com desenho procedural "
+                        "próprio de reserva",
                         "formato compatível com OpenAI (/v1/chat/completions)"],
         "limites": ["não sabe notícias de hoje", "não navega na internet",
                     "admite quando não sabe", "respostas curtas, sem texto longo"],
@@ -209,6 +213,8 @@ ROTAS = {
     "/": {"GET"}, "/health": {"GET"}, "/v1/status": {"GET"},
     "/v1/models": {"GET"}, "/v1/uso": {"GET"},
     "/v1/chat": {"POST"}, "/v1/chat/completions": {"POST"},
+    "/v1/imagens": {"POST"}, "/v1/images": {"POST"},
+    "/v1/images/generations": {"POST"},
     "/v1/completions": {"POST"},
     "/v1/chaves": {"GET", "POST"},
 }
@@ -391,7 +397,7 @@ class H(BaseHTTPRequestHandler):
                                  {"Allow": ", ".join(sorted(ROTAS[rota]))}, inicio)
             return self.erro(404, "rota_desconhecida", f"A rota {rota} não existe.",
                              "Rotas: GET /v1/status, GET /v1/models, POST /v1/chat, "
-                             "POST /v1/chat/completions, POST /v1/chaves.", inicio=inicio)
+                             "POST /v1/chat/completions, POST /v1/imagens, POST /v1/chaves.", inicio=inicio)
         except Exception:
             traceback.print_exc()
             return self.erro(500, "erro_interno", "Erro interno do servidor.",
@@ -402,6 +408,8 @@ class H(BaseHTTPRequestHandler):
         try:
             if rota in ("/v1/chat", "/v1/chat/completions", "/v1/completions"):
                 return self._chat(rota, inicio)
+            if rota in ("/v1/imagens", "/v1/images", "/v1/images/generations"):
+                return self._imagens(rota, inicio)
             if rota == "/v1/chaves":
                 return self._criar_chave(inicio)
             if rota in ROTAS:
@@ -411,7 +419,7 @@ class H(BaseHTTPRequestHandler):
                                  {"Allow": ", ".join(sorted(ROTAS[rota]))}, inicio)
             return self.erro(404, "rota_desconhecida", f"A rota {rota} não existe.",
                              "Rotas: GET /v1/status, GET /v1/models, POST /v1/chat, "
-                             "POST /v1/chat/completions, POST /v1/chaves.", inicio=inicio)
+                             "POST /v1/chat/completions, POST /v1/imagens, POST /v1/chaves.", inicio=inicio)
         except Exception:
             traceback.print_exc()
             return self.erro(500, "erro_interno", "Erro interno do servidor.",
@@ -511,6 +519,14 @@ class H(BaseHTTPRequestHandler):
                              '{"model": "luma", "messages": [{"role": "user", "content": "oi"}]}.',
                              headers, inicio)
         r = responder_com_contexto(msg, turnos)
+        if eh_pedido_imagem(msg):
+            img = criar_imagem(msg, esperar=bool(dados.get("esperar")))
+            r["imagem"] = img
+            r["resposta"] = ("Pronto, criei sua imagem! " +
+                             ("Ela veio da IA gratuita ligada em mim (Pollinations/Sana)."
+                              if img["formato"] != "svg" else
+                              "A IA gratuita estava no limite, então desenhei eu mesma."))
+            r["intencao"] = "criar_imagem"; r["fonte"] = img["fonte"]
         registrar(chave["id"], rota, 200)
 
         if rota == "/v1/chat":
@@ -540,6 +556,46 @@ class H(BaseHTTPRequestHandler):
                               "confianca": r.get("confianca"),
                               "fonte": r.get("fonte"),
                               "contexto_usado": r.get("contexto_usado")}}
+        return self.enviar(200, corpo, headers, inicio)
+
+    def _imagens(self, rota, inicio):
+        dados, falha = self.corpo_json()
+        chave, headers = self.exigir_chave(rota, inicio)
+        if not chave:
+            return
+        if falha:
+            registrar(chave["id"], rota, falha[0])
+            return self.erro(falha[0], falha[1], falha[2], falha[3], headers, inicio)
+        modelo_pedido = str(dados.get("model") or dados.get("modelo") or MODELO)
+        if modelo_pedido not in MODELOS_ACEITOS:
+            registrar(chave["id"], rota, 400)
+            return self.erro(400, "modelo_desconhecido",
+                             f"Modelo '{modelo_pedido}' não existe nesta API.",
+                             f"Use \"model\": \"{MODELO}\". Veja GET /v1/models.",
+                             headers, inicio)
+        prompt = ""
+        for campo in ("prompt", "mensagem", "message", "descricao", "texto"):
+            v = dados.get(campo)
+            if isinstance(v, str) and v.strip():
+                prompt = v.strip()[:500]; break
+        if not prompt:
+            registrar(chave["id"], rota, 400)
+            return self.erro(400, "prompt_vazio", "Nenhum prompt de imagem foi enviado.",
+                             'Envie {"prompt": "pôr do sol na praia com um barco"}.',
+                             headers, inicio)
+        seed = dados.get("seed", dados.get("semente"))
+        seed = seed if isinstance(seed, int) else None
+        img = criar_imagem(prompt, seed=seed, esperar=bool(dados.get("esperar")),
+                           forcar_procedural=bool(dados.get("procedural")))
+        registrar(chave["id"], rota, 200)
+        corpo = {"created": int(time.time()), "modelo": MODELO,
+                 "prompt": img["prompt"], "prompt_en": img.get("prompt_en"),
+                 "semente": img["semente"], "fonte": img["fonte"],
+                 "aviso": img["aviso"],
+                 "data": [{"b64_json": img["base64"], "formato": img["formato"],
+                           "largura": img["largura"], "altura": img["altura"]}]}
+        if img["formato"] == "svg":
+            corpo["data"][0]["svg"] = img["svg"]
         return self.enviar(200, corpo, headers, inicio)
 
     def _stream_openai(self, rota, texto, headers, inicio):
