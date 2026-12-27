@@ -40,7 +40,7 @@ curl -X POST https://luma-api-beiv.onrender.com/v1/chat/completions \
 | POST | `/v1/chat/completions` | chave | formato OpenAI: `{"model":"luma","messages":[...]}` → `choices[0].message.content` (aceita `"stream": true`) |
 | POST | `/v1/completions` | chave | formato OpenAI antigo: `{"model":"luma","prompt":"oi"}` |
 | GET | `/v1/uso` | chave | plano, limites e requisições da chave |
-| POST | `/v1/chaves` | qualquer um | cria chave **grátis** `luma_...` (uma vez só; máx. 3/dia por IP) |
+| POST | `/v1/chaves` | qualquer um | cria chave **grátis** `luma_...` (uma vez só; máx. 10/dia por IP) |
 | GET | `/v1/chaves` | dono | lista chaves (prefixo, plano, revogada) |
 | DELETE | `/v1/chaves/<id>` | dono | revoga a chave |
 

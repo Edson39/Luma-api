@@ -471,15 +471,15 @@ class H(BaseHTTPRequestHandler):
                                  'Exemplo: {"nome": "cliente", "plano": "pro"}.',
                                  inicio=inicio)
             return self.enviar(201, criar_chave(nome, plano), inicio=inicio)
-        # Criação pública de chave GRÁTIS. Anti-abuso: 3 chaves/IP/24h.
+        # Criação pública de chave GRÁTIS. Anti-abuso: 10 chaves/IP/24h.
         ip = ip_cliente(self); agora = int(time.time())
         c = db()
         recentes = c.execute("SELECT COUNT(*) n FROM criacoes_ip WHERE ip=? AND ts>?",
                              (ip, agora - 86400)).fetchone()["n"]
-        if recentes >= 3:
+        if recentes >= 10:
             c.close()
             return self.erro(429, "limite_chaves",
-                             "Limite de 3 chaves grátis por dia neste IP atingido.",
+                             "Limite de 10 chaves grátis por dia neste IP atingido.",
                              "Use uma chave que você já criou ou tente amanhã.",
                              {"Retry-After": 3600}, inicio)
         c.execute("INSERT INTO criacoes_ip(ip,ts) VALUES(?,?)", (ip, agora))
